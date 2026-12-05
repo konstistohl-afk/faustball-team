@@ -1,0 +1,255 @@
+// Termine: Zu-/Absagen mit Frist, Fahrgemeinschaften (Spiel/Turnier), Aufgaben pro Termin.
+import { S, act, isAdmin, settings, playerName, activePlayers, templates } from '../app.js';
+import { api } from '../api.js';
+import { esc, sheet, clock, lock } from '../ui.js';
+import { dayDate, hm, MONTHS, KIND, deadlineOf, fmtLeft, fmtWhen } from '../dates.js';
+import { renderWeek } from './week.js';
+import { openEventForm, openAttendance } from './team.js';
+
+const REASONS = ['Arbeit', 'krank', 'verletzt', 'Uni/Schule', 'Urlaub', 'privat'];
+
+/** Gilt eine Aufgaben-Vorlage für diesen Termin? (when: all | training | games | home) */
+export const taskFits = (t, e) => {
+  const w = t.when || 'all';
+  if (w === 'training') return e.kind === 'training';
+  if (w === 'games') return e.kind !== 'training';
+  if (w === 'home') return e.kind !== 'training' && !!e.home;
+  return true;
+};
+
+const endOf = (e) => (e.ends_at ? new Date(e.ends_at) : new Date(new Date(e.starts_at).getTime() + 2 * 3600e3));
+
+export function render() {
+  const now = new Date();
+  const evs = S.data.events;
+  const upcoming = evs.filter((e) => endOf(e) > now);
+  const past = evs.filter((e) => endOf(e) <= now && now - new Date(e.starts_at) < 21 * 864e5).reverse();
+  const adm = isAdmin();
+  const needConfirm = adm ? past.filter((e) => e.kind === 'training' && !e.cancelled && !e.attendance_confirmed).length : 0;
+
+  return `${renderWeek()}
+    <div class="section-title"><span class="grow">Kommende Termine</span>${adm ? '<button class="link" data-act="newEvent">+ Termin</button>' : ''}</div>
+    ${upcoming.length ? upcoming.map((e) => card(e, now)).join('') : '<div class="card empty">Noch keine Termine eingetragen.</div>'}
+    ${past.length ? `<div class="section-title"><button class="link" data-act="toggle" data-key="past">${S.ui.open.has('past') ? 'Vergangene ausblenden' : 'Letzte 3 Wochen anzeigen'}</button>
+      ${needConfirm ? `<span class="badge cancel" style="margin-left:auto">${needConfirm} × Anwesenheit offen</span>` : ''}</div>
+      ${S.ui.open.has('past') ? past.map((e) => card(e, now, true)).join('') : ''}` : ''}`;
+}
+
+function card(e, now, isPast = false) {
+  const st = settings();
+  const d = new Date(e.starts_at);
+  const end = e.ends_at ? new Date(e.ends_at) : null;
+  const adm = isAdmin();
+  const rs = S.data.rsvps.filter((r) => r.event === e.id);
+  const mine = rs.find((r) => r.player === S.me);
+  const dl = deadlineOf(e, st);
+  const closed = now > dl;
+  const canAnswer = !e.cancelled && !isPast && S.me && (!closed || adm);
+  const players = activePlayers();
+  const yes = rs.filter((r) => r.status === 'yes');
+  const no = rs.filter((r) => r.status === 'no');
+  const maybe = rs.filter((r) => r.status === 'maybe');
+  const answered = new Set(rs.filter((r) => r.status).map((r) => r.player));
+  const open = players.filter((p) => !answered.has(p.id));
+  const title = e.title || KIND[e.kind];
+  const meta = [`${dayDate(d)} · ${hm(d)}${end ? '–' + hm(end) : ''}`, e.location].filter(Boolean).map(esc).join(' · ');
+  const whoKey = 'who:' + e.id;
+  const min = Number(st.minPlayers || 5);
+
+  let deadlineLine = '';
+  if (!e.cancelled && !isPast) {
+    deadlineLine = closed
+      ? `<div class="deadline closed">${lock}<span>Frist abgelaufen${adm ? ' (du kannst als Admin noch ändern)' : `, melde dich bei ${esc(st.contact || 'dem Trainer')}`}</span></div>`
+      : `<div class="deadline">${clock}<span>Zu-/Absagen bis ${fmtWhen(dl)} · noch ${fmtLeft(dl - now)}</span></div>`;
+  }
+
+  const btn = (s, label) => `<button class="${s}${mine?.status === s ? ' on' : ''}" data-act="rsvp" data-ev="${e.id}" data-st="${s}" ${canAnswer ? '' : 'disabled'} aria-pressed="${mine?.status === s}">${label}</button>`;
+
+  const isAttendance = isPast && e.kind === 'training' && !e.cancelled;
+  return `<article class="card${e.cancelled ? ' muted' : ''}">
+    <div class="ev-head">
+      <div class="ev-date"><div class="m">${MONTHS[d.getMonth()]}</div><div class="d">${d.getDate()}</div></div>
+      <div class="grow">
+        <div class="ev-title"><span class="badge ${e.kind}">${KIND[e.kind]}</span>${e.home && e.kind !== 'training' ? '<span class="badge gray">Heim</span>' : ''}${e.cancelled ? '<span class="badge cancel">Abgesagt</span>' : ''}${e.kind === 'training' && !e.title ? '' : esc(title)}</div>
+        <div class="ev-meta">${meta}</div>
+        ${e.meet ? `<div class="ev-meta">Treffpunkt: ${esc(e.meet)}</div>` : ''}
+        ${e.note ? `<div class="ev-meta">${esc(e.note)}</div>` : ''}
+      </div>
+      ${adm ? `<button class="icon-btn" data-act="editEvent" data-ev="${e.id}" aria-label="Termin bearbeiten">⋯</button>` : ''}
+    </div>
+    ${isPast ? '' : `<div class="rsvp">${btn('yes', 'Dabei')}${btn('no', 'Nicht dabei')}${btn('maybe', '?')}</div>`}
+    ${mine?.status === 'no' && mine.reason ? `<div class="small dim mt">Dein Grund: ${esc(mine.reason)}</div>` : ''}
+    ${deadlineLine}
+    ${!e.cancelled && !isPast && e.kind !== 'training' && yes.length < min ? `<div class="warn">Erst ${yes.length} Zusage${yes.length === 1 ? '' : 'n'}, mindestens ${min} nötig</div>` : ''}
+    ${isAttendance ? attendanceLine(e) : ''}
+    <button class="counts${S.ui.open.has(whoKey) ? ' open' : ''}" data-act="toggle" data-key="${whoKey}" aria-expanded="${S.ui.open.has(whoKey)}">
+      <span class="c-yes">${yes.length} dabei</span><span class="c-no">${no.length} nicht</span>
+      ${maybe.length ? `<span class="c-open">${maybe.length} ?</span>` : ''}<span class="c-open">${open.length} offen</span><span class="chev">›</span>
+    </button>
+    ${S.ui.open.has(whoKey) ? whoList(e, yes, no, maybe, open) : ''}
+    ${!e.cancelled && !isPast && e.kind !== 'training' ? rides(e) : ''}
+    ${!e.cancelled && !isPast ? eventTasks(e) : ''}
+  </article>`;
+}
+
+function attendanceLine(e) {
+  const adm = isAdmin();
+  return `<div class="row mt small">
+    <span class="grow dim">${e.attendance_confirmed ? '✓ Anwesenheit bestätigt' : 'Anwesenheit noch nicht bestätigt'}</span>
+    ${adm ? `<button class="btn sm" data-act="attendance" data-ev="${e.id}">${e.attendance_confirmed ? 'Ändern' : 'Bestätigen'}</button>` : ''}
+  </div>`;
+}
+
+function whoList(e, yes, no, maybe, open) {
+  const adm = isAdmin();
+  const chip = (pid, cls, extra = '') => {
+    const tag = adm ? 'button' : 'span';
+    return `<${tag} class="chip ${cls}${pid === S.me ? ' me' : ''}" ${adm ? `data-act="adminRsvp" data-ev="${e.id}" data-p="${pid}"` : ''}>${esc(playerName(pid))}${extra}</${tag}>`;
+  };
+  const grp = (t, items) => (items.length ? `<div class="grp"><div class="grp-t">${t}</div><div class="chips">${items.join('')}</div></div>` : '');
+  return `<div class="who">
+    ${grp('Dabei', yes.map((r) => chip(r.player, 'yes')))}
+    ${grp('Nicht dabei', no.map((r) => chip(r.player, 'no', r.reason ? ` <span class="r">· ${esc(r.reason)}</span>` : '')))}
+    ${grp('Vielleicht', maybe.map((r) => chip(r.player, '')))}
+    ${grp('Noch keine Antwort', open.map((p) => chip(p.id, '')))}
+    ${adm ? '<div class="small dimmer mt">Als Admin: Namen antippen, um für jemanden zu ändern.</div>' : ''}
+  </div>`;
+}
+
+function rides(e) {
+  const list = S.data.rides.filter((d) => d.event === e.id);
+  const seats = S.data.seats;
+  const key = 'rides:' + e.id;
+  const amDriver = list.some((d) => d.driver === S.me);
+  const myRide = list.find((d) => seats.some((s) => s.ride === d.id && s.player === S.me));
+  const yes = S.data.rsvps.filter((r) => r.event === e.id && r.status === 'yes').map((r) => r.player);
+  const covered = new Set([...list.map((d) => d.driver), ...seats.filter((s) => list.some((d) => d.id === s.ride)).map((s) => s.player)]);
+  const without = yes.filter((p) => !covered.has(p));
+  const free = list.reduce((n, d) => n + d.seats - seats.filter((s) => s.ride === d.id).length, 0);
+  const isOpen = S.ui.open.has(key);
+  return `<div class="sub">
+    <button class="sub-t counts${isOpen ? ' open' : ''}" style="margin:0;padding:0;border:0" data-act="toggle" data-key="${key}">
+      Fahrgemeinschaft · ${list.length} Auto${list.length === 1 ? '' : 's'}, ${free} frei${myRide ? ' · du fährst mit ' + esc(playerName(myRide.driver)) : amDriver ? ' · du fährst' : ''}<span class="chev">›</span>
+    </button>
+    ${isOpen ? `
+      ${list.map((d) => {
+        const pass = seats.filter((s) => s.ride === d.id);
+        const left = d.seats - pass.length;
+        const inIt = pass.some((s) => s.player === S.me);
+        const mineD = d.driver === S.me;
+        return `<div class="ride">
+          <div class="grow"><div><b>${esc(playerName(d.driver))}</b>${d.from_text ? ` <span class="dim">ab ${esc(d.from_text)}</span>` : ''}
+            <span class="seats">${'<i class="t"></i>'.repeat(pass.length)}${'<i></i>'.repeat(Math.max(0, left))}</span></div>
+            <div class="small dim">${pass.length ? 'Mit: ' + pass.map((s) => esc(playerName(s.player))).join(', ') : 'Noch niemand dabei'}</div></div>
+          ${mineD ? `<button class="btn sm" data-act="offerRide" data-ev="${e.id}">Ändern</button>`
+            : inIt ? `<button class="btn sm danger" data-act="joinRide" data-ride="${d.id}" data-join="0">Aussteigen</button>`
+            : left > 0 && S.me ? `<button class="btn sm" data-act="joinRide" data-ride="${d.id}" data-join="1">Mitfahren</button>`
+            : '<span class="small dimmer">voll</span>'}
+        </div>`;
+      }).join('') || '<div class="small dim">Noch niemand fährt.</div>'}
+      ${without.length ? `<div class="small dim mt">Zugesagt, aber noch ohne Fahrt: ${without.map((p) => esc(playerName(p))).join(', ')}</div>` : ''}
+      ${!amDriver && S.me ? `<button class="btn sm mt" data-act="offerRide" data-ev="${e.id}">Ich fahre und nehme Leute mit</button>` : ''}
+    ` : ''}
+  </div>`;
+}
+
+function eventTasks(e) {
+  const tpl = templates().filter((t) => t.scope !== 'week' && taskFits(t, e));
+  if (!tpl.length) return '';
+  const adm = isAdmin();
+  return `<div class="sub"><div class="sub-t">Aufgaben</div>
+    ${tpl.map((t) => {
+      const k = S.data.tasks.find((x) => x.template === t.id && x.event === e.id);
+      const who = k?.player;
+      return `<div class="task">
+        <span class="grow">${esc(t.name)}</span>
+        ${adm ? `<button class="link who-tag${who ? (who === S.me ? ' me' : '') : ' open'}" data-act="assignTask" data-tpl="${t.id}" data-ev="${e.id}">${who ? esc(playerName(who)) : 'offen'}</button>`
+          : `<span class="who-tag${who ? (who === S.me ? ' me' : '') : ' open'}">${who ? esc(playerName(who)) : 'offen'}</span>`}
+        ${!S.me ? '' : who === S.me ? `<button class="btn sm danger" data-act="takeTask" data-tpl="${t.id}" data-ev="${e.id}" data-take="0">Abgeben</button>`
+          : !who ? `<button class="btn sm" data-act="takeTask" data-tpl="${t.id}" data-ev="${e.id}" data-take="1">Übernehme ich</button>` : ''}
+      </div>`;
+    }).join('')}
+  </div>`;
+}
+
+const ev = (id) => S.data.events.find((e) => e.id === id);
+
+function reasonSheet(e, pid, onDone) {
+  const r = S.data.rsvps.find((x) => x.event === e.id && x.player === pid);
+  sheet('Absagen: ' + (e.title || KIND[e.kind]), `
+    <p class="small dim" style="margin-top:-6px">Grund (optional, sehen alle im Team)</p>
+    <div class="chips" style="margin-bottom:12px">${REASONS.map((x) => `<label class="chip"><input type="radio" name="r" value="${x}" style="display:none" ${r?.reason === x ? 'checked' : ''}>${x}</label>`).join('')}</div>
+    <label class="field"><span>oder eigener Grund</span><input name="own" maxlength="80" value="${esc(REASONS.includes(r?.reason) ? '' : r?.reason || '')}"></label>`,
+  {
+    submit: 'Absagen',
+    onSubmit: (f) => {
+      const fd = new FormData(f);
+      return onDone(String(fd.get('own') || '').trim() || fd.get('r') || '');
+    },
+  });
+  // Auswahl sichtbar machen
+  document.querySelectorAll('.sheet .chips label').forEach((l) => {
+    const inp = l.querySelector('input');
+    const sync = () => document.querySelectorAll('.sheet .chips label').forEach((x) => x.classList.toggle('no', x.querySelector('input').checked));
+    inp.addEventListener('change', sync); sync();
+  });
+}
+
+export const actions = {
+  rsvp(el) {
+    const e = ev(el.dataset.ev); const s = el.dataset.st;
+    const mine = S.data.rsvps.find((r) => r.event === e.id && r.player === S.me);
+    if (mine?.status === s) return act(api.rsvp(S.auth, e.id, S.me, null), 'Antwort zurückgenommen');
+    if (s === 'no') return reasonSheet(e, S.me, (reason) => act(api.rsvp(S.auth, e.id, S.me, 'no', reason), 'Abgesagt'));
+    return act(api.rsvp(S.auth, e.id, S.me, s), s === 'yes' ? 'Zugesagt' : 'Gespeichert');
+  },
+  adminRsvp(el) {
+    const e = ev(el.dataset.ev); const pid = el.dataset.p;
+    const r = S.data.rsvps.find((x) => x.event === e.id && x.player === pid);
+    const opt = (v, l) => `<label class="list-row"><span class="grow">${l}</span><input type="radio" name="s" value="${v}" ${(r?.status || '') === v ? 'checked' : ''}></label>`;
+    sheet(playerName(pid), `<div class="card flat">${opt('yes', 'Dabei')}${opt('no', 'Nicht dabei')}${opt('maybe', 'Vielleicht')}${opt('', 'Keine Antwort')}</div>
+      <label class="field mt"><span>Grund bei Absage</span><input name="reason" maxlength="80" value="${esc(r?.reason || '')}"></label>`, {
+      onSubmit: (f) => {
+        const fd = new FormData(f); const s = fd.get('s') || null;
+        return act(api.rsvp(S.auth, e.id, pid, s, String(fd.get('reason') || '')), 'Geändert');
+      },
+    });
+  },
+  offerRide(el) {
+    const e = ev(el.dataset.ev);
+    const d = S.data.rides.find((x) => x.event === e.id && x.driver === S.me);
+    sheet('Ich fahre', `
+      <label class="field"><span>Freie Plätze</span><input name="seats" type="number" min="1" max="8" value="${d?.seats || 3}" required></label>
+      <label class="field"><span>Abfahrt von (optional)</span><input name="from" maxlength="80" placeholder="z. B. Hauptplatz, 12:30" value="${esc(d?.from_text || '')}"></label>`, {
+      submit: d ? 'Speichern' : 'Anbieten',
+      danger: d ? 'Ich fahre doch nicht' : null,
+      onDanger: () => act(api.rideOffer(S.auth, e.id, S.me, 0, ''), 'Fahrt entfernt'),
+      onSubmit: (f) => {
+        const fd = new FormData(f);
+        return act(api.rideOffer(S.auth, e.id, S.me, Number(fd.get('seats')), String(fd.get('from') || '')), 'Fahrt eingetragen');
+      },
+    });
+  },
+  joinRide(el) {
+    const join = el.dataset.join === '1';
+    act(api.rideJoin(S.auth, el.dataset.ride, S.me, join), join ? 'Du fährst mit' : 'Ausgestiegen');
+  },
+  takeTask(el) {
+    const take = el.dataset.take === '1';
+    act(api.taskTake(S.auth, el.dataset.tpl, el.dataset.ev || null, el.dataset.week || null, S.me, take), take ? 'Übernommen, danke!' : 'Abgegeben');
+  },
+  assignTask(el) {
+    const t = templates().find((x) => x.id === el.dataset.tpl);
+    const cur = S.data.tasks.find((x) => x.template === t.id && (el.dataset.ev ? x.event === el.dataset.ev : x.week_start === el.dataset.week));
+    sheet(t.name + ' einteilen', `<label class="field"><span>Zuständig</span><select name="p">
+      <option value="">— offen —</option>
+      ${activePlayers().map((p) => `<option value="${p.id}" ${cur?.player === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
+    </select></label>`, {
+      onSubmit: (f) => act(api.admin(S.auth, 'task_assign', { template: t.id, event: el.dataset.ev || null, week: el.dataset.week || null, player: new FormData(f).get('p') || null }), 'Eingeteilt'),
+    });
+  },
+  newEvent() { openEventForm(null); },
+  editEvent(el) { openEventForm(ev(el.dataset.ev)); },
+  attendance(el) { openAttendance(ev(el.dataset.ev)); },
+};
+

@@ -3,7 +3,7 @@
    - Supabase-Aufrufe gehen nie durch den Cache
    - neue Version wartet auf „Jetzt laden“ im Banner
    Bei jeder Änderung an einer Datei: VERSION erhöhen. */
-const VERSION = 'v1.0.0';
+const VERSION = 'v1.1.0';
 const CACHE = `fbteam-${VERSION}`;
 const ASSETS = [
   './', './index.html', './manifest.json',
