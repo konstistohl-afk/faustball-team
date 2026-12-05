@@ -8,7 +8,8 @@ const now = () => new Date();
 
 function seed() {
   const names = ['Konsti', 'Max', 'Lukas', 'Felix', 'Jakob', 'Tobias', 'Simon', 'David', 'Florian', 'Paul'];
-  const players = names.map((name, i) => ({ id: uid(), name, active: true, sort: i, created_at: now().toISOString() }));
+  const players = names.map((name, i) => ({ id: uid(), name, active: true, sort: i, role: 'player', created_at: now().toISOString() }));
+  const trainers = ['Hans', 'Maria'].map((name, i) => ({ id: uid(), name, active: true, sort: 100 + i, role: 'trainer', created_at: now().toISOString() }));
   const events = []; const rsvps = []; const tasks = [];
   const at = (days, h, m = 0) => { const d = new Date(); d.setDate(d.getDate() + days); d.setHours(h, m, 0, 0); return d; };
   const add = (kind, start, durH, extra = {}) => {
@@ -52,6 +53,13 @@ function seed() {
   }));
   players.slice(1, 4).forEach((p) => rsvps.push({ event: g1.id, player: p.id, status: 'yes', reason: '', attended: null, updated_at: now().toISOString() }));
   rsvps.push({ event: g1.id, player: players[5].id, status: 'no', reason: 'Urlaub', attended: null, updated_at: now().toISOString() });
+  rsvps.push({ event: t2.id, player: trainers[0].id, status: 'yes', reason: '', attended: null, updated_at: now().toISOString() });
+  rsvps.push({ event: t2.id, player: trainers[1].id, status: 'no', reason: 'Arbeit', attended: null, updated_at: now().toISOString() });
+  const later = new Date(t2.starts_at); later.setMinutes(later.getMinutes() + 30);
+  const proposals = [{ id: uid(), event: t2.id, player: players[7].id, new_start: later.toISOString(), new_end: null,
+    note: 'Bus kommt erst 18:45', status: 'pending', created_at: now().toISOString(), decided_at: null }];
+  const votes = [1, 2, 3].map((i) => ({ proposal: proposals[0].id, player: players[i].id, ok: true }))
+    .concat([{ proposal: proposals[0].id, player: players[4].id, ok: false }]);
 
   const rides = [{ id: uid(), event: g1.id, driver: players[1].id, seats: 3, from_text: 'Drösing Hauptplatz' }];
   const seats = [{ ride: rides[0].id, player: players[2].id }];
@@ -73,7 +81,7 @@ function seed() {
         { id: 'halle', name: 'Halle aufsperren', scope: 'week', rotation: false },
       ],
     },
-    players, events, rsvps, rides, seats, tasks,
+    players: [...players, ...trainers], events, rsvps, rides, seats, tasks, proposals, votes,
   };
 }
 
@@ -82,6 +90,8 @@ function load() {
   if (db) return db;
   try { db = JSON.parse(localStorage.getItem(KEY)); } catch { db = null; }
   if (!db) { db = seed(); save(); }
+  db.proposals ||= []; db.votes ||= [];
+  db.players.forEach((p) => { p.role ||= 'player'; });
   return db;
 }
 function save() { localStorage.setItem(KEY, JSON.stringify(db)); }
@@ -99,6 +109,27 @@ const ok = (x = {}) => ({ ok: true, ...x });
 const player = (id) => db.players.find((p) => p.id === id);
 const event = (id) => db.events.find((e) => e.id === id);
 
+// Zeit-Vorschlag übernehmen
+function applyProposal(x) {
+  const e = event(x.event);
+  const shift = new Date(x.new_start) - new Date(e.starts_at);
+  e.ends_at = x.new_end || (e.ends_at ? new Date(new Date(e.ends_at).getTime() + shift).toISOString() : null);
+  e.starts_at = x.new_start; e.updated_at = now().toISOString();
+  x.status = 'accepted'; x.decided_at = now().toISOString();
+  db.proposals.forEach((y) => { if (y.event === e.id && y.status === 'pending') { y.status = 'superseded'; y.decided_at = x.decided_at; } });
+}
+// Alle aktiven (auch Trainer), die nicht abgesagt haben, außer dem Vorschlagenden, müssen zustimmen
+function checkProposals(eventId) {
+  const e = event(eventId);
+  if (!e || e.cancelled || new Date(e.starts_at) <= now()) return false;
+  for (const x of db.proposals.filter((y) => y.event === eventId && y.status === 'pending').sort((a, b) => a.created_at.localeCompare(b.created_at))) {
+    const need = db.players.filter((p) => p.active && p.id !== x.player
+      && !db.rsvps.some((r) => r.event === eventId && r.player === p.id && r.status === 'no'));
+    if (need.length && need.every((p) => db.votes.some((v) => v.proposal === x.id && v.player === p.id && v.ok))) { applyProposal(x); return true; }
+  }
+  return false;
+}
+
 const fns = {
   fb_setup() { return err('exists'); },
 
@@ -112,6 +143,8 @@ const fns = {
       players: [...db.players].sort((a, b) => a.sort - b.sort || a.name.localeCompare(b.name)),
       events: [...db.events].sort((a, b) => a.starts_at.localeCompare(b.starts_at)),
       rsvps: db.rsvps, rides: db.rides, seats: db.seats, tasks: db.tasks,
+      proposalVotes: db.votes.filter((v) => db.proposals.some((x) => x.id === v.proposal && x.status === 'pending')),
+      proposals: db.proposals.filter((x) => { const e = event(x.event); return e && new Date(e.starts_at) > new Date(Date.now() - 14 * 864e5); }),
     };
   },
 
@@ -137,6 +170,7 @@ const fns = {
       const evRides = db.rides.filter((d) => d.event === p_event).map((d) => d.id);
       db.seats = db.seats.filter((s) => !mine.includes(s.ride) && !(evRides.includes(s.ride) && s.player === p_player));
     }
+    checkProposals(p_event);
     save(); return ok();
   },
 
@@ -185,6 +219,36 @@ const fns = {
     save(); return ok();
   },
 
+  fb_propose({ p_code, p_pin, p_event, p_player, p_start, p_end, p_note }) {
+    if (!level(p_code, p_pin)) return err('pin');
+    const e = event(p_event); if (!e || !player(p_player)) return err('not-found');
+    db.proposals = db.proposals.filter((x) => !(x.event === p_event && x.player === p_player && x.status === 'pending'));
+    if (!p_start) { save(); return ok(); }
+    if (e.cancelled) return err('cancelled');
+    const s = new Date(p_start);
+    if (new Date(e.starts_at) < now() || s < now()) return err('past');
+    if (p_end && new Date(p_end) <= s) return err('invalid');
+    if (Math.abs(s - new Date(e.starts_at)) > 864e5) return err('invalid');
+    db.proposals.push({ id: uid(), event: p_event, player: p_player, new_start: s.toISOString(), new_end: p_end ? new Date(p_end).toISOString() : null,
+      note: String(p_note || '').slice(0, 120), status: 'pending', created_at: now().toISOString(), decided_at: null });
+    save(); return ok();
+  },
+
+  fb_proposal_vote({ p_code, p_pin, p_proposal, p_player, p_ok }) {
+    if (!level(p_code, p_pin)) return err('pin');
+    const x = db.proposals.find((y) => y.id === p_proposal); if (!x || !player(p_player)) return err('not-found');
+    if (x.status !== 'pending') return err('decided');
+    if (new Date(event(x.event).starts_at) < now()) return err('past');
+    if (x.player === p_player) return err('invalid');
+    db.votes = db.votes.filter((v) => !(v.proposal === p_proposal && v.player === p_player));
+    if (p_ok !== null && p_ok !== undefined) db.votes.push({ proposal: p_proposal, player: p_player, ok: !!p_ok });
+    const accepted = checkProposals(x.event);
+    save(); return ok({ accepted });
+  },
+
+  fb_push_subscribe() { return err('demo'); },
+  fb_push_unsubscribe() { return ok(); },
+
   fb_admin({ p_code, p_pin, p_action, p }) {
     const lvl = level(p_code, p_pin); if (!lvl) return err('pin'); if (lvl < 2) return err('admin');
     const t = db.team;
@@ -214,8 +278,8 @@ const fns = {
         db.tasks = db.tasks.filter((k) => k.event !== p.id); save(); return ok();
       case 'player_save':
         if (!String(p.name || '').trim()) return err('invalid');
-        if (p.id) { const x = player(p.id); if (x) { x.name = p.name.trim().slice(0, 40); if (p.active !== undefined) x.active = p.active; } }
-        else db.players.push({ id: uid(), name: p.name.trim().slice(0, 40), active: true, sort: Math.max(-1, ...db.players.map((x) => x.sort)) + 1 });
+        if (p.id) { const x = player(p.id); if (x) { x.name = p.name.trim().slice(0, 40); if (p.active !== undefined) x.active = p.active; if (['player', 'trainer'].includes(p.role)) x.role = p.role; } }
+        else db.players.push({ id: uid(), name: p.name.trim().slice(0, 40), active: true, role: p.role === 'trainer' ? 'trainer' : 'player', sort: Math.max(-1, ...db.players.map((x) => x.sort)) + 1 });
         save(); return ok();
       case 'player_delete':
         db.players = db.players.filter((x) => x.id !== p.id); db.rsvps = db.rsvps.filter((r) => r.player !== p.id);
@@ -235,7 +299,7 @@ const fns = {
         k.player = p.player || null; save(); return ok();
       }
       case 'rotate': {
-        const ps = db.players.filter((x) => x.active).sort((a, b) => a.sort - b.sort || a.name.localeCompare(b.name)).map((x) => x.id);
+        const ps = db.players.filter((x) => x.active && x.role !== 'trainer').sort((a, b) => a.sort - b.sort || a.name.localeCompare(b.name)).map((x) => x.id);
         if (!ps.length) return err('no-players');
         const prev = db.tasks.filter((k) => k.template === p.template && k.week_start && k.player && k.week_start < p.from)
           .sort((a, b) => b.week_start.localeCompare(a.week_start))[0];
@@ -257,6 +321,12 @@ const fns = {
           if (!k) { k = { id: uid(), template: p.template, event: null, week_start: wk }; db.tasks.push(k); }
           k.player = cand;
         }
+        save(); return ok();
+      }
+      case 'proposal_decide': {
+        const x = db.proposals.find((y) => y.id === p.id && y.status === 'pending'); if (!x) return err('not-found');
+        if (p.accept) applyProposal(x);
+        else { x.status = 'rejected'; x.decided_at = now().toISOString(); }
         save(); return ok();
       }
       case 'attendance': {

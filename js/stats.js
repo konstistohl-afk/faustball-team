@@ -24,7 +24,8 @@ export function computeStats(data, range) {
   const byKey = new Map(data.rsvps.map((r) => [r.event + '|' + r.player, r]));
   const get = (e, p) => byKey.get(e.id + '|' + p.id);
 
-  const players = data.players.filter((p) => p.active || data.rsvps.some((r) => r.player === p.id && past.some((e) => e.id === r.event)));
+  const ps = data.players.filter((p) => p.role !== 'trainer');
+  const players = ps.filter((p) => p.active || data.rsvps.some((r) => r.player === p.id && past.some((e) => e.id === r.event)));
   const rows = players.map((p) => {
     let tr = 0; let gm = 0; let noAnswer = 0; let streak = 0; let streakDone = false;
     const reasons = {};
@@ -51,14 +52,14 @@ export function computeStats(data, range) {
   const weeks = new Map();
   for (const e of trainings) {
     const w = weekStart(new Date(e.starts_at));
-    const n = data.players.filter((p) => wasThere(get(e, p))).length;
+    const n = ps.filter((p) => wasThere(get(e, p))).length;
     const x = weeks.get(w) || { sum: 0, cnt: 0 };
     x.sum += n; x.cnt++; weeks.set(w, x);
   }
   const weekly = [...weeks.entries()].sort((a, b) => a[0].localeCompare(b[0])).slice(-12)
     .map(([w, x]) => ({ week: w, avg: x.sum / x.cnt }));
 
-  const totalThere = trainings.reduce((s, e) => s + data.players.filter((p) => wasThere(get(e, p))).length, 0);
+  const totalThere = trainings.reduce((s, e) => s + ps.filter((p) => wasThere(get(e, p))).length, 0);
   const reasons = {};
   rows.forEach((r) => Object.entries(r.reasons).forEach(([k, v]) => { reasons[k] = (reasons[k] || 0) + v; }));
 
@@ -71,7 +72,7 @@ export function computeStats(data, range) {
 
 /** Wer hat wie oft Aufgaben übernommen (für faire Verteilung) */
 export function taskCounts(data, from) {
-  const counts = new Map(data.players.map((p) => [p.id, 0]));
+  const counts = new Map(data.players.filter((p) => p.role !== 'trainer').map((p) => [p.id, 0]));
   const evStart = new Map(data.events.map((e) => [e.id, e.starts_at.slice(0, 10)]));
   for (const k of data.tasks) {
     if (!k.player) continue;

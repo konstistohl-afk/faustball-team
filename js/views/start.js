@@ -1,5 +1,5 @@
 // Einstieg: nicht eingerichtet · neues Team · PIN · „Wer bist du?“
-import { S, render, load, setAuth, setMe, setTab, activePlayers, joinTeam } from '../app.js';
+import { S, render, load, setAuth, setMe, setTab, activePlayers, activeTrainers, joinTeam } from '../app.js';
 import { api, DEMO, errText } from '../api.js';
 import { esc, toast } from '../ui.js';
 
@@ -47,9 +47,10 @@ export function pin() {
 }
 
 export function pick() {
-  const ps = activePlayers();
-  return hero('Wer bist du?', 'Tipp einmal auf deinen Namen. Das Handy merkt sich das.') + (ps.length
-    ? `<div class="pick">${ps.map((p) => `<button data-act="pickMe" data-id="${p.id}">${esc(p.name)}</button>`).join('')}</div>`
+  const ps = activePlayers(); const ts = activeTrainers();
+  const btns = (l) => `<div class="pick">${l.map((p) => `<button data-act="pickMe" data-id="${p.id}">${esc(p.name)}</button>`).join('')}</div>`;
+  return hero('Wer bist du?', 'Tipp einmal auf deinen Namen. Das Handy merkt sich das.') + (ps.length || ts.length
+    ? btns(ps) + (ts.length ? `<div class="section-title" style="margin-top:20px">Trainer</div>${btns(ts)}` : '')
     : '<div class="empty">Noch niemand im Kader. Der Trainer muss erst die Namen eintragen.</div>');
 }
 

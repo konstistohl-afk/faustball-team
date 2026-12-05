@@ -1,7 +1,7 @@
 // Termine: Zu-/Absagen mit Frist, Fahrgemeinschaften (Spiel/Turnier), Aufgaben pro Termin.
-import { S, act, isAdmin, settings, playerName, activePlayers, templates } from '../app.js';
+import { S, act, isAdmin, settings, playerName, activePlayers, activeTrainers, isTrainer, templates } from '../app.js';
 import { api } from '../api.js';
-import { esc, sheet, clock, lock } from '../ui.js';
+import { esc, sheet, clock, lock, toast } from '../ui.js';
 import { dayDate, hm, MONTHS, KIND, deadlineOf, fmtLeft, fmtWhen } from '../dates.js';
 import { renderWeek } from './week.js';
 import { openEventForm, openAttendance } from './team.js';
@@ -46,9 +46,11 @@ function card(e, now, isPast = false) {
   const closed = now > dl;
   const canAnswer = !e.cancelled && !isPast && S.me && (!closed || adm);
   const players = activePlayers();
-  const yes = rs.filter((r) => r.status === 'yes');
-  const no = rs.filter((r) => r.status === 'no');
-  const maybe = rs.filter((r) => r.status === 'maybe');
+  // Trainer zählen nicht mit, sie stehen in einer eigenen Zeile
+  const prs = rs.filter((r) => !isTrainer(r.player));
+  const yes = prs.filter((r) => r.status === 'yes');
+  const no = prs.filter((r) => r.status === 'no');
+  const maybe = prs.filter((r) => r.status === 'maybe');
   const answered = new Set(rs.filter((r) => r.status).map((r) => r.player));
   const open = players.filter((p) => !answered.has(p.id));
   const title = e.title || KIND[e.kind];
@@ -80,6 +82,7 @@ function card(e, now, isPast = false) {
     ${isPast ? '' : `<div class="rsvp">${btn('yes', 'Dabei')}${btn('no', 'Nicht dabei')}${btn('maybe', '?')}</div>`}
     ${mine?.status === 'no' && mine.reason ? `<div class="small dim mt">Dein Grund: ${esc(mine.reason)}</div>` : ''}
     ${deadlineLine}
+    ${!e.cancelled && !isPast ? proposals(e, now) : ''}
     ${!e.cancelled && !isPast && e.kind !== 'training' && yes.length < min ? `<div class="warn">Erst ${yes.length} Zusage${yes.length === 1 ? '' : 'n'}, mindestens ${min} nötig</div>` : ''}
     ${isAttendance ? attendanceLine(e) : ''}
     <button class="counts${S.ui.open.has(whoKey) ? ' open' : ''}" data-act="toggle" data-key="${whoKey}" aria-expanded="${S.ui.open.has(whoKey)}">
@@ -87,9 +90,79 @@ function card(e, now, isPast = false) {
       ${maybe.length ? `<span class="c-open">${maybe.length} ?</span>` : ''}<span class="c-open">${open.length} offen</span><span class="chev">›</span>
     </button>
     ${S.ui.open.has(whoKey) ? whoList(e, yes, no, maybe, open) : ''}
+    ${e.cancelled ? '' : trainerLine(e, rs)}
     ${!e.cancelled && !isPast && e.kind !== 'training' ? rides(e) : ''}
     ${!e.cancelled && !isPast ? eventTasks(e) : ''}
   </article>`;
+}
+
+/** „Trainer: Hans ✓ · Maria ✗ · Sepp ?“ – sichtbar, aber nicht mitgezählt */
+function trainerLine(e, rs) {
+  const ts = activeTrainers();
+  if (!ts.length) return '';
+  const adm = isAdmin();
+  const mark = { yes: ['✓', 'yes'], no: ['✗', 'no'], maybe: ['?', ''] };
+  return `<div class="trainers small"><span class="dim">Trainer</span>${ts.map((t) => {
+    const r = rs.find((x) => x.player === t.id);
+    const [m, cls] = mark[r?.status] || ['–', 'none'];
+    const tag = adm ? 'button' : 'span';
+    return `<${tag} class="tr ${cls}${t.id === S.me ? ' me' : ''}" ${adm ? `data-act="adminRsvp" data-ev="${e.id}" data-p="${t.id}"` : ''} title="${r?.status === 'no' && r.reason ? esc(r.reason) : ''}">${esc(t.name)} <b>${m}</b></${tag}>`;
+  }).join('')}</div>`;
+}
+
+const diffLabel = (from, to) => {
+  const m = Math.round((new Date(to) - new Date(from)) / 60000);
+  if (!m) return 'gleiche Zeit';
+  const a = Math.abs(m); const t = a % 60 ? (a >= 60 ? `${Math.floor(a / 60)} h ${a % 60} min` : `${a} min`) : `${a / 60} h`;
+  return `${t} ${m < 0 ? 'früher' : 'später'}`;
+};
+
+/** Wer muss einem Vorschlag zustimmen? Alle Aktiven (auch Trainer), die nicht abgesagt haben, außer dem Vorschlagenden. */
+export function proposalVoters(x) {
+  const no = new Set(S.data.rsvps.filter((r) => r.event === x.event && r.status === 'no').map((r) => r.player));
+  return S.data.players.filter((p) => p.active && p.id !== x.player && !no.has(p.id));
+}
+
+/** Offene Zeit-Vorschläge mit Abstimmung + „Andere Zeit vorschlagen“ */
+function proposals(e, now) {
+  const list = (S.data.proposals || []).filter((x) => x.event === e.id && x.status === 'pending');
+  const started = new Date(e.starts_at) <= now;
+  const adm = isAdmin();
+  const mineOpen = list.some((x) => x.player === S.me);
+  const votes = S.data.proposalVotes || [];
+  const rows = list.map((x) => {
+    const st = new Date(x.new_start);
+    const need = proposalVoters(x);
+    const vs = votes.filter((v) => v.proposal === x.id);
+    const okIds = new Set(vs.filter((v) => v.ok).map((v) => v.player));
+    const against = vs.filter((v) => !v.ok && need.some((p) => p.id === v.player));
+    const yesN = need.filter((p) => okIds.has(p.id)).length;
+    const missing = need.filter((p) => !vs.some((v) => v.player === p.id));
+    const myVote = vs.find((v) => v.player === S.me);
+    const iNeed = S.me && need.some((p) => p.id === S.me);
+    const key = 'pv:' + x.id;
+    const pct = need.length ? Math.round((yesN / need.length) * 100) : 0;
+    return `<div class="prop">
+      <div class="grow" style="min-width:0;flex-basis:100%"><b>${esc(playerName(x.player))}</b> schlägt <b>${hm(st)}${x.new_end ? '–' + hm(new Date(x.new_end)) : ''}</b> vor
+        <span class="dim">(${diffLabel(e.starts_at, x.new_start)})</span>${x.note ? `<div class="small dim">${esc(x.note)}</div>` : ''}
+        <button class="link small prop-prog" data-act="toggle" data-key="${key}">
+          <span class="bar"><i style="width:${pct}%"></i></span>${yesN} von ${need.length} einverstanden${against.length ? ` · <span class="red">${against.length} dagegen</span>` : ''}
+        </button>
+        ${S.ui.open.has(key) ? `<div class="small dim" style="margin-top:4px">
+          ${okIds.size ? `<div>✓ ${need.filter((p) => okIds.has(p.id)).map((p) => esc(p.name)).join(', ')}</div>` : ''}
+          ${against.length ? `<div class="red">✗ ${against.map((v) => esc(playerName(v.player))).join(', ')}</div>` : ''}
+          ${missing.length ? `<div>Fehlt noch: ${missing.map((p) => esc(p.name)).join(', ')}</div>` : ''}</div>` : ''}
+      </div>
+      ${iNeed ? `<div class="row" style="gap:6px">
+          <button class="btn sm${myVote?.ok === true ? ' primary' : ''}" data-act="voteProposal" data-id="${x.id}" data-ok="1" aria-pressed="${myVote?.ok === true}">Passt mir</button>
+          <button class="btn sm${myVote?.ok === false ? ' danger' : ''}" data-act="voteProposal" data-id="${x.id}" data-ok="0" aria-pressed="${myVote?.ok === false}">Passt nicht</button></div>` : ''}
+      ${x.player === S.me ? '<button class="btn sm" data-act="withdrawProposal" data-ev="' + e.id + '">Zurückziehen</button>' : ''}
+      ${adm ? `<div class="row" style="gap:6px"><button class="btn sm primary" data-act="decideProposal" data-id="${x.id}" data-ok="1">Für alle annehmen</button><button class="btn sm" data-act="decideProposal" data-id="${x.id}" data-ok="0">Ablehnen</button></div>` : ''}
+    </div>`;
+  }).join('');
+  const link = !started && S.me && !mineOpen ? `<button class="link small prop-link" data-act="propose" data-ev="${e.id}">Andere Uhrzeit vorschlagen</button>` : '';
+  if (!rows && !link) return '';
+  return `${rows ? `<div class="sub props"><div class="sub-t">Zeit-Vorschläge · gilt, wenn alle einverstanden sind</div>${rows}</div>` : ''}${link}`;
 }
 
 function attendanceLine(e) {
@@ -247,6 +320,48 @@ export const actions = {
     </select></label>`, {
       onSubmit: (f) => act(api.admin(S.auth, 'task_assign', { template: t.id, event: el.dataset.ev || null, week: el.dataset.week || null, player: new FormData(f).get('p') || null }), 'Eingeteilt'),
     });
+  },
+  propose(el) {
+    const e = ev(el.dataset.ev);
+    const st = new Date(e.starts_at); const en = e.ends_at ? new Date(e.ends_at) : null;
+    sheet('Andere Uhrzeit vorschlagen', `
+      <p class="small dim" style="margin-top:-6px">${esc(e.title || KIND[e.kind])} · ${dayDate(st)}, geplant ${hm(st)}${en ? '–' + hm(en) : ''} Uhr.<br>Alle im Team stimmen ab. Sind alle einverstanden (außer wer abgesagt hat), gilt die neue Uhrzeit. Der Trainer kann ihn auch direkt annehmen.</p>
+      <div class="chips" style="margin-bottom:12px">${[-60, -30, -15, 15, 30, 60].map((m) => `<button type="button" class="chip" data-shift="${m}">${m > 0 ? '+' : '−'}${Math.abs(m)} min</button>`).join('')}</div>
+      <div class="grid2">
+        <label class="field"><span>Neuer Beginn</span><input name="start" type="time" required value="${hm(st)}"></label>
+        <label class="field"><span>Ende (optional)</span><input name="end" type="time" placeholder="gleich lang"></label>
+      </div>
+      <label class="field"><span>Warum? (optional)</span><input name="note" maxlength="120" placeholder="z. B. Arbeit bis 18 Uhr"></label>`, {
+      submit: 'Vorschlag senden',
+      onSubmit: (f) => {
+        const fd = new FormData(f);
+        const at = (v) => { const [h, m] = String(v).split(':').map(Number); const d = new Date(st); d.setHours(h, m, 0, 0); return d; };
+        const ns = at(fd.get('start'));
+        const ne = fd.get('end') ? at(fd.get('end')) : null;
+        if (ne && ne <= ns) ne.setDate(ne.getDate() + 1);
+        if (ns.getTime() === st.getTime() && !ne) { toast('Das ist dieselbe Uhrzeit'); return false; }
+        return act(api.propose(S.auth, e.id, S.me, ns.toISOString(), ne ? ne.toISOString() : null, String(fd.get('note') || '').trim()), 'Vorschlag gesendet');
+      },
+    });
+    const inp = document.querySelector('.sheet input[name="start"]');
+    document.querySelectorAll('.sheet [data-shift]').forEach((b) => b.addEventListener('click', () => {
+      const d = new Date(st.getTime() + Number(b.dataset.shift) * 60000); inp.value = hm(d);
+    }));
+  },
+  async voteProposal(el) {
+    const ok = el.dataset.ok === '1';
+    const mine = (S.data.proposalVotes || []).find((v) => v.proposal === el.dataset.id && v.player === S.me);
+    const val = mine && mine.ok === ok ? null : ok; // nochmal tippen = Stimme zurücknehmen
+    let accepted = false;
+    const done = await act(api.proposalVote(S.auth, el.dataset.id, S.me, val).then((r) => { accepted = r?.accepted; }));
+    if (done) toast(accepted ? 'Alle einverstanden: neue Uhrzeit gilt' : val === null ? 'Stimme zurückgenommen' : ok ? 'Du bist einverstanden' : 'Du bist dagegen');
+  },
+  withdrawProposal(el) { act(api.propose(S.auth, el.dataset.ev, S.me, null, null, ''), 'Vorschlag zurückgezogen'); },
+  decideProposal(el) {
+    const ok = el.dataset.ok === '1';
+    const x = S.data.proposals.find((y) => y.id === el.dataset.id);
+    if (ok && !confirm(`Termin für alle auf ${hm(new Date(x.new_start))} Uhr verschieben, auch wenn noch nicht alle zugestimmt haben? Alle bekommen eine Nachricht.`)) return;
+    act(api.admin(S.auth, 'proposal_decide', { id: el.dataset.id, accept: ok }), ok ? 'Uhrzeit geändert' : 'Abgelehnt');
   },
   newEvent() { openEventForm(null); },
   editEvent(el) { openEventForm(ev(el.dataset.ev)); },

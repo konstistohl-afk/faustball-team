@@ -81,6 +81,62 @@ create unique index if not exists fb_task_week_uq  on fb_task(team, template, we
 
 create table if not exists fb_fail (code text not null, at timestamptz not null default now());
 
+-- v1.4: Trainer (sehen und zu-/absagen, zählen aber nicht mit)
+alter table fb_player add column if not exists role text not null default 'player';
+do $$ begin
+  alter table fb_player add constraint fb_player_role_chk check (role in ('player','trainer'));
+exception when duplicate_object then null; end $$;
+
+-- v1.4: Zeit-Vorschläge („früher/später anfangen?“), der Admin bestätigt
+create table if not exists fb_proposal (
+  id         uuid primary key default gen_random_uuid(),
+  event      uuid not null references fb_event(id) on delete cascade,
+  player     uuid not null references fb_player(id) on delete cascade,
+  new_start  timestamptz not null,
+  new_end    timestamptz,
+  note       text not null default '',
+  status     text not null default 'pending' check (status in ('pending','accepted','rejected','superseded')),
+  created_at timestamptz not null default now(),
+  decided_at timestamptz
+);
+create unique index if not exists fb_proposal_pending_uq on fb_proposal(event, player) where status = 'pending';
+-- v1.4.2: Alle stimmen über einen Vorschlag ab; sind alle einverstanden, gilt die neue Zeit
+create table if not exists fb_proposal_vote (
+  proposal uuid not null references fb_proposal(id) on delete cascade,
+  player   uuid not null references fb_player(id) on delete cascade,
+  ok       boolean not null,
+  at       timestamptz not null default now(),
+  primary key (proposal, player)
+);
+
+-- v1.4: Push-Benachrichtigungen
+create table if not exists fb_push_sub (
+  endpoint   text primary key,
+  team       text not null references fb_team(code) on delete cascade,
+  player     uuid references fb_player(id) on delete cascade,
+  admin      boolean not null default false,
+  keys       jsonb not null,
+  prefs      jsonb not null default '{"vote":true,"start":true,"news":true}',
+  created_at timestamptz not null default now()
+);
+create table if not exists fb_push_log (
+  endpoint text not null, key text not null, at timestamptz not null default now(),
+  primary key (endpoint, key)
+);
+-- Nachrichten-Warteschlange: player gesetzt = an diese Person, to_admins = an Admins, sonst an alle im Team
+create table if not exists fb_push_queue (
+  id         bigserial primary key,
+  team       text not null references fb_team(code) on delete cascade,
+  player     uuid,
+  to_admins  boolean not null default false,
+  title      text not null,
+  body       text not null,
+  created_at timestamptz not null default now(),
+  sent_at    timestamptz
+);
+-- v1.4.1: Nachricht an alle außer dieser Person (z. B. dem, der den Vorschlag gemacht hat)
+alter table fb_push_queue add column if not exists skip_player uuid;
+
 alter table fb_team      enable row level security;
 alter table fb_player    enable row level security;
 alter table fb_event     enable row level security;
@@ -89,6 +145,11 @@ alter table fb_ride      enable row level security;
 alter table fb_ride_seat enable row level security;
 alter table fb_task      enable row level security;
 alter table fb_fail      enable row level security;
+alter table fb_proposal  enable row level security;
+alter table fb_proposal_vote enable row level security;
+alter table fb_push_sub  enable row level security;
+alter table fb_push_log  enable row level security;
+alter table fb_push_queue enable row level security;
 
 -- ---------- Hilfsfunktionen ----------
 
@@ -112,6 +173,16 @@ begin
   delete from fb_fail where at < now() - interval '1 day';
   return 0;
 end $$;
+
+-- „Mo 07.12. 18:30“ in Wiener Zeit
+create or replace function fb_fmt(ts timestamptz) returns text language sql stable as $$
+  select (array['So','Mo','Di','Mi','Do','Fr','Sa'])[extract(dow from ts at time zone 'Europe/Vienna')::int + 1]
+         || ' ' || to_char(ts at time zone 'Europe/Vienna', 'DD.MM. HH24:MI')
+$$;
+create or replace function fb_label(e fb_event) returns text language sql immutable as $$
+  select case e.kind when 'training' then 'Training' when 'spiel' then 'Spiel' else 'Turnier' end
+         || case when coalesce(e.title,'') <> '' then ' ' || e.title else '' end
+$$;
 
 create or replace function fb_err(lvl int) returns jsonb language sql immutable as $$
   select jsonb_build_object('error', case when lvl = -1 then 'locked' else 'pin' end)
@@ -155,7 +226,12 @@ begin
                        where e.team = p_code and e.starts_at > now() - interval '2 days'), '[]'),
     'seats', coalesce((select jsonb_agg(to_jsonb(s)) from fb_ride_seat s join fb_ride d on d.id = s.ride join fb_event e on e.id = d.event
                        where e.team = p_code and e.starts_at > now() - interval '2 days'), '[]'),
-    'tasks', coalesce((select jsonb_agg(to_jsonb(k) - 'team') from fb_task k where k.team = p_code), '[]')
+    'tasks', coalesce((select jsonb_agg(to_jsonb(k) - 'team') from fb_task k where k.team = p_code), '[]'),
+    'proposals', coalesce((select jsonb_agg(to_jsonb(x) order by x.created_at) from fb_proposal x join fb_event e on e.id = x.event
+                           where e.team = p_code and e.starts_at > now() - interval '14 days'), '[]'),
+    'proposalVotes', coalesce((select jsonb_agg(jsonb_build_object('proposal', v.proposal, 'player', v.player, 'ok', v.ok))
+                           from fb_proposal_vote v join fb_proposal x on x.id = v.proposal join fb_event e on e.id = x.event
+                           where e.team = p_code and x.status = 'pending'), '[]')
   );
 end $$;
 
@@ -192,6 +268,8 @@ begin
     delete from fb_ride where event = p_event and driver = p_player;
     delete from fb_ride_seat s using fb_ride d where s.ride = d.id and d.event = p_event and s.player = p_player;
   end if;
+  -- wer absagt, muss bei Zeit-Vorschlägen nicht mehr zustimmen
+  perform fb_proposal_check(p_event);
   return jsonb_build_object('ok', true);
 end $$;
 
@@ -278,6 +356,7 @@ returns jsonb language plpgsql security definer set search_path = public, extens
 declare
   lvl int := fb_level(p_code, p_pin);
   ev jsonb; nid uuid; players uuid[]; n int; idx int; w int; wk date; cand uuid; tries int; last uuid; ok boolean; m record;
+  old_start timestamptz; xe fb_event; pr fb_proposal; dt interval;
 begin
   if lvl <= 0 then return fb_err(lvl); end if;
   if lvl < 2 then return jsonb_build_object('error', 'admin'); end if;
@@ -286,6 +365,7 @@ begin
     ev := p;
     if ev->>'kind' not in ('training','spiel','turnier') or ev->>'starts_at' is null then return jsonb_build_object('error','invalid'); end if;
     if coalesce(ev->>'id','') <> '' then
+      select starts_at into old_start from fb_event where id = (ev->>'id')::uuid and team = p_code;
       update fb_event set kind = ev->>'kind', title = left(coalesce(ev->>'title',''),80),
         starts_at = (ev->>'starts_at')::timestamptz, ends_at = nullif(ev->>'ends_at','')::timestamptz,
         location = left(coalesce(ev->>'location',''),120), meet = left(coalesce(ev->>'meet',''),120),
@@ -293,6 +373,13 @@ begin
         home = ev->>'kind' <> 'training' and coalesce((ev->>'home')::boolean, false), updated_at = now()
       where id = (ev->>'id')::uuid and team = p_code returning id into nid;
       if ev->>'kind' = 'training' then delete from fb_ride where event = nid; end if;
+      if nid is not null and old_start is distinct from (ev->>'starts_at')::timestamptz and (ev->>'starts_at')::timestamptz > now() then
+        select * into xe from fb_event where id = nid;
+        if not xe.cancelled then
+          insert into fb_push_queue(team, title, body) values (p_code, 'Termin geändert',
+            fb_label(xe) || ': jetzt ' || fb_fmt(xe.starts_at) || ' (vorher ' || fb_fmt(old_start) || ')');
+        end if;
+      end if;
     else
       insert into fb_event(team, kind, title, starts_at, ends_at, location, meet, note, deadline_hours, home)
       values (p_code, ev->>'kind', left(coalesce(ev->>'title',''),80), (ev->>'starts_at')::timestamptz, nullif(ev->>'ends_at','')::timestamptz,
@@ -324,11 +411,13 @@ begin
   elsif p_action = 'player_save' then
     if coalesce(trim(p->>'name'),'') = '' then return jsonb_build_object('error','invalid'); end if;
     if coalesce(p->>'id','') <> '' then
-      update fb_player set name = left(trim(p->>'name'),40), active = coalesce((p->>'active')::boolean, active)
+      update fb_player set name = left(trim(p->>'name'),40), active = coalesce((p->>'active')::boolean, active),
+        role = case when p->>'role' in ('player','trainer') then p->>'role' else role end
       where id = (p->>'id')::uuid and team = p_code;
     else
-      insert into fb_player(team, name, sort) values (p_code, left(trim(p->>'name'),40),
-        coalesce((select max(sort) + 1 from fb_player where team = p_code), 0));
+      insert into fb_player(team, name, sort, role) values (p_code, left(trim(p->>'name'),40),
+        coalesce((select max(sort) + 1 from fb_player where team = p_code), 0),
+        case when p->>'role' = 'trainer' then 'trainer' else 'player' end);
     end if;
     return jsonb_build_object('ok', true);
 
@@ -362,7 +451,7 @@ begin
   elsif p_action = 'rotate' then
     -- Reihum durch den aktiven Kader; überspringt, wer in der Woche bei allen Terminen abgesagt hat.
     -- Bereits eingeteilte Wochen bleiben unverändert.
-    players := array(select id from fb_player where team = p_code and active order by sort, name);
+    players := array(select id from fb_player where team = p_code and active and role = 'player' order by sort, name);
     n := coalesce(array_length(players, 1), 0);
     if n = 0 then return jsonb_build_object('error','no-players'); end if;
     select player into last from fb_task where team = p_code and template = p->>'template' and week_start is not null
@@ -395,6 +484,22 @@ begin
     end loop;
     return jsonb_build_object('ok', true);
 
+  elsif p_action = 'proposal_decide' then
+    -- p = {id, accept}
+    select x.* into pr from fb_proposal x join fb_event ev2 on ev2.id = x.event
+      where x.id = (p->>'id')::uuid and ev2.team = p_code and x.status = 'pending';
+    if pr.id is null then return jsonb_build_object('error','not-found'); end if;
+    select * into xe from fb_event where id = pr.event;
+    if coalesce((p->>'accept')::boolean, false) then
+      perform fb_proposal_apply(pr.id, 'vom Trainer bestätigt');
+    else
+      update fb_proposal set status = 'rejected', decided_at = now() where id = pr.id;
+      insert into fb_push_queue(team, title, body) values (p_code, 'Zeit-Vorschlag abgelehnt',
+        coalesce((select name from fb_player where id = pr.player), '?') || 's Vorschlag (' || to_char(pr.new_start at time zone 'Europe/Vienna', 'HH24:MI')
+        || ') wurde abgelehnt. ' || fb_label(xe) || ' bleibt um ' || to_char(xe.starts_at at time zone 'Europe/Vienna', 'HH24:MI') || '.');
+    end if;
+    return jsonb_build_object('ok', true);
+
   elsif p_action = 'attendance' then
     -- p = {event, marks: {playerId: true|false|null}, confirmed: bool}
     for m in select key, value from jsonb_each(coalesce(p->'marks','{}')) loop
@@ -411,18 +516,218 @@ begin
   return jsonb_build_object('error', 'unknown-action');
 end $$;
 
+-- ---------- Zeit-Vorschläge: übernehmen + „alle einverstanden?“ ----------
+
+-- Neue Uhrzeit übernehmen (Admin „für alle“ oder automatisch, wenn alle zugestimmt haben)
+create or replace function fb_proposal_apply(p_id uuid, p_why text) returns void
+language plpgsql security definer set search_path = public as $$
+declare pr fb_proposal; xe fb_event;
+begin
+  select * into pr from fb_proposal where id = p_id and status = 'pending';
+  if pr.id is null then return; end if;
+  select * into xe from fb_event where id = pr.event;
+  update fb_event set starts_at = pr.new_start,
+    ends_at = coalesce(pr.new_end, xe.ends_at + (pr.new_start - xe.starts_at)), updated_at = now() where id = xe.id;
+  update fb_proposal set status = 'accepted', decided_at = now() where id = pr.id;
+  update fb_proposal set status = 'superseded', decided_at = now() where event = xe.id and status = 'pending';
+  insert into fb_push_queue(team, title, body) values (xe.team, 'Neue Uhrzeit',
+    fb_label(xe) || ': jetzt ' || fb_fmt(pr.new_start) || ' statt ' || fb_fmt(xe.starts_at) || ' (' || p_why || ')');
+end $$;
+
+-- Zustimmen müssen alle aktiven Teammitglieder (auch Trainer), die für den Termin nicht abgesagt haben.
+-- Wer den Vorschlag gemacht hat, ist automatisch einverstanden. Gibt true zurück, wenn ein Vorschlag angenommen wurde.
+create or replace function fb_proposal_check(p_event uuid) returns boolean
+language plpgsql security definer set search_path = public as $$
+declare x record; need int; yes int;
+begin
+  for x in select pr.id, pr.player, e.team from fb_proposal pr join fb_event e on e.id = pr.event
+           where pr.event = p_event and pr.status = 'pending' and e.starts_at > now() and not e.cancelled
+           order by pr.created_at loop
+    select count(*), count(*) filter (where v.ok) into need, yes
+    from fb_player pl
+    left join fb_proposal_vote v on v.proposal = x.id and v.player = pl.id
+    where pl.team = x.team and pl.active and pl.id <> x.player
+      and not exists (select 1 from fb_rsvp r where r.event = p_event and r.player = pl.id and r.status = 'no');
+    if need > 0 and yes = need then
+      perform fb_proposal_apply(x.id, 'alle einverstanden');
+      return true;
+    end if;
+  end loop;
+  return false;
+end $$;
+
+-- Abstimmen: p_ok true = passt mir, false = passt nicht, null = Stimme zurücknehmen
+create or replace function fb_proposal_vote(p_code text, p_pin text, p_proposal uuid, p_player uuid, p_ok boolean)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare lvl int := fb_level(p_code, p_pin); pr fb_proposal; ev_start timestamptz;
+begin
+  if lvl <= 0 then return fb_err(lvl); end if;
+  select x.* into pr from fb_proposal x join fb_event e on e.id = x.event where x.id = p_proposal and e.team = p_code;
+  if pr.id is null or not exists (select 1 from fb_player where id = p_player and team = p_code) then
+    return jsonb_build_object('error', 'not-found');
+  end if;
+  if pr.status <> 'pending' then return jsonb_build_object('error', 'decided'); end if;
+  select starts_at into ev_start from fb_event where id = pr.event;
+  if ev_start < now() then return jsonb_build_object('error', 'past'); end if;
+  if pr.player = p_player then return jsonb_build_object('error', 'invalid'); end if;
+  if p_ok is null then
+    delete from fb_proposal_vote where proposal = p_proposal and player = p_player;
+  else
+    insert into fb_proposal_vote(proposal, player, ok) values (p_proposal, p_player, p_ok)
+    on conflict (proposal, player) do update set ok = excluded.ok, at = now();
+  end if;
+  return jsonb_build_object('ok', true, 'accepted', fb_proposal_check(pr.event));
+end $$;
+
+-- ---------- Zeit-Vorschlag (Spieler) ----------
+-- p_start null = eigenen offenen Vorschlag zurückziehen
+
+create or replace function fb_propose(p_code text, p_pin text, p_event uuid, p_player uuid, p_start timestamptz, p_end timestamptz, p_note text)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare lvl int := fb_level(p_code, p_pin); e fb_event; who text;
+begin
+  if lvl <= 0 then return fb_err(lvl); end if;
+  select * into e from fb_event where id = p_event and team = p_code;
+  select name into who from fb_player where id = p_player and team = p_code;
+  if e.id is null or who is null then return jsonb_build_object('error', 'not-found'); end if;
+  delete from fb_proposal where event = p_event and player = p_player and status = 'pending';
+  if p_start is null then return jsonb_build_object('ok', true); end if;
+  if e.cancelled then return jsonb_build_object('error', 'cancelled'); end if;
+  if e.starts_at < now() or p_start < now() then return jsonb_build_object('error', 'past'); end if;
+  if p_end is not null and p_end <= p_start then return jsonb_build_object('error', 'invalid'); end if;
+  if abs(extract(epoch from p_start - e.starts_at)) > 86400 then return jsonb_build_object('error', 'invalid'); end if;
+  insert into fb_proposal(event, player, new_start, new_end, note) values (p_event, p_player, p_start, p_end, left(coalesce(p_note,''), 120));
+  -- an alle im Team (außer dem Vorschlagenden), der Admin entscheidet in der App
+  insert into fb_push_queue(team, skip_player, title, body) values (p_code, p_player, 'Zeit-Vorschlag von ' || who,
+    fb_label(e) || ' ' || fb_fmt(e.starts_at) || ': lieber ' || to_char(p_start at time zone 'Europe/Vienna', 'HH24:MI')
+    || case when coalesce(p_note,'') <> '' then ' – ' || left(p_note, 80) else '' end || '. Stimm in der App ab.');
+  return jsonb_build_object('ok', true);
+end $$;
+
+-- ---------- Push: an-/abmelden ----------
+
+create or replace function fb_push_subscribe(p_code text, p_pin text, p_player uuid, p_sub jsonb, p_prefs jsonb)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare lvl int := fb_level(p_code, p_pin);
+begin
+  if lvl <= 0 then return fb_err(lvl); end if;
+  if coalesce(p_sub->>'endpoint','') !~ '^https://' or p_sub->'keys'->>'p256dh' is null or p_sub->'keys'->>'auth' is null then
+    return jsonb_build_object('error', 'invalid');
+  end if;
+  if p_player is not null and not exists (select 1 from fb_player where id = p_player and team = p_code) then
+    return jsonb_build_object('error', 'not-found');
+  end if;
+  insert into fb_push_sub(endpoint, team, player, admin, keys, prefs)
+  values (p_sub->>'endpoint', p_code, p_player, lvl = 2,
+          jsonb_build_object('p256dh', p_sub->'keys'->>'p256dh', 'auth', p_sub->'keys'->>'auth'),
+          coalesce(p_prefs, '{"vote":true,"start":true,"news":true}'))
+  on conflict (endpoint) do update set team = excluded.team, player = excluded.player, admin = excluded.admin,
+    keys = excluded.keys, prefs = excluded.prefs;
+  return jsonb_build_object('ok', true);
+end $$;
+
+create or replace function fb_push_unsubscribe(p_code text, p_pin text, p_endpoint text)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare lvl int := fb_level(p_code, p_pin);
+begin
+  if lvl <= 0 then return fb_err(lvl); end if;
+  delete from fb_push_sub where endpoint = p_endpoint and team = p_code;
+  return jsonb_build_object('ok', true);
+end $$;
+
+-- ---------- Push: was ist fällig? (nur für die Edge Function „fb-push“, service_role) ----------
+-- Liefert Nachrichten [{endpoint, keys, title, body, tag}] und merkt sie sich, damit nichts doppelt kommt.
+
+create or replace function fb_push_due() returns jsonb
+language plpgsql security definer set search_path = public, extensions as $$
+declare res jsonb := '[]'; r record;
+begin
+  -- 1) Warteschlange (Vorschläge, Zeitänderungen …)
+  for r in
+    select q.id, q.title, q.body, s.endpoint, s.keys from fb_push_queue q
+    join fb_push_sub s on s.team = q.team
+     and ((q.player is not null and s.player = q.player)
+       or (q.player is null and q.to_admins and s.admin)
+       or (q.player is null and not q.to_admins))
+     and (q.skip_player is null or s.player is distinct from q.skip_player)
+     and coalesce((s.prefs->>'news')::boolean, true)
+    where q.sent_at is null and q.created_at > now() - interval '1 day'
+  loop
+    res := res || jsonb_build_object('endpoint', r.endpoint, 'keys', r.keys, 'title', r.title, 'body', r.body, 'tag', 'q' || r.id);
+  end loop;
+  update fb_push_queue set sent_at = now() where sent_at is null;
+  delete from fb_push_queue where created_at < now() - interval '7 days';
+
+  -- 2) Abstimm-Erinnerung: Frist endet bald, noch keine Antwort
+  for r in
+    select s.endpoint, s.keys, e.id, fb_label(e) as label, e.starts_at,
+           e.starts_at - make_interval(secs => coalesce(e.deadline_hours, (t.settings->'deadlines'->>e.kind)::numeric, 0) * 3600) as dl,
+           coalesce((t.settings->>'remindVoteHours')::numeric, 12) as vh
+    from fb_event e
+    join fb_team t on t.code = e.team
+    join fb_push_sub s on s.team = e.team and s.player is not null and coalesce((s.prefs->>'vote')::boolean, true)
+    join fb_player p on p.id = s.player and p.active
+    where not e.cancelled and e.starts_at > now() and e.starts_at < now() + interval '15 days'
+      and not exists (select 1 from fb_rsvp r2 where r2.event = e.id and r2.player = s.player and r2.status is not null)
+      and not exists (select 1 from fb_push_log l where l.endpoint = s.endpoint and l.key = 'vote:' || e.id)
+  loop
+    if r.dl > now() and r.dl <= now() + make_interval(secs => r.vh * 3600) then
+      res := res || jsonb_build_object('endpoint', r.endpoint, 'keys', r.keys, 'tag', 'vote:' || r.id,
+        'title', 'Noch abstimmen: ' || r.label,
+        'body', fb_fmt(r.starts_at) || ' – bitte zu- oder absagen. Frist bis ' || fb_fmt(r.dl) || '.');
+      insert into fb_push_log(endpoint, key) values (r.endpoint, 'vote:' || r.id) on conflict do nothing;
+    end if;
+  end loop;
+
+  -- 3) Termin-Erinnerung: kurz vor Beginn, an alle, die nicht abgesagt haben
+  for r in
+    select s.endpoint, s.keys, e.id, fb_label(e) as label, e.starts_at, e.location, e.meet,
+           coalesce((t.settings->>'remindStartHours')::numeric, 3) as hrs
+    from fb_event e
+    join fb_team t on t.code = e.team
+    join fb_push_sub s on s.team = e.team and s.player is not null and coalesce((s.prefs->>'start')::boolean, true)
+    join fb_player p on p.id = s.player and p.active
+    where not e.cancelled and e.starts_at > now() and e.starts_at < now() + interval '2 days'
+      and not exists (select 1 from fb_rsvp r2 where r2.event = e.id and r2.player = s.player and r2.status = 'no')
+      and not exists (select 1 from fb_push_log l where l.endpoint = s.endpoint and l.key = 'start:' || e.id)
+  loop
+    if r.starts_at <= now() + make_interval(secs => r.hrs * 3600) then
+      res := res || jsonb_build_object('endpoint', r.endpoint, 'keys', r.keys, 'tag', 'start:' || r.id,
+        'title', r.label || ' um ' || to_char(r.starts_at at time zone 'Europe/Vienna', 'HH24:MI'),
+        'body', fb_fmt(r.starts_at)
+          || case when coalesce(r.location,'') <> '' then ' · ' || r.location else '' end
+          || case when coalesce(r.meet,'') <> '' then ' · Treffpunkt ' || r.meet else '' end);
+      insert into fb_push_log(endpoint, key) values (r.endpoint, 'start:' || r.id) on conflict do nothing;
+    end if;
+  end loop;
+  delete from fb_push_log where at < now() - interval '60 days';
+  return res;
+end $$;
+
+create or replace function fb_push_gone(p_endpoints text[]) returns void
+language sql security definer set search_path = public as $$
+  delete from fb_push_sub where endpoint = any(p_endpoints)
+$$;
+
 -- ---------- Rechte: nur die Funktionen, nie die Tabellen ----------
 
-revoke all on fb_team, fb_player, fb_event, fb_rsvp, fb_ride, fb_ride_seat, fb_task, fb_fail from anon, authenticated;
-revoke all on function fb_hash(text,text), fb_level(text,text), fb_err(int) from public, anon, authenticated;
+revoke all on fb_team, fb_player, fb_event, fb_rsvp, fb_ride, fb_ride_seat, fb_task, fb_fail,
+  fb_proposal, fb_proposal_vote, fb_push_sub, fb_push_log, fb_push_queue from anon, authenticated;
+revoke all on function fb_hash(text,text), fb_level(text,text), fb_err(int), fb_fmt(timestamptz), fb_label(fb_event),
+  fb_push_due(), fb_push_gone(text[]), fb_proposal_apply(uuid,text), fb_proposal_check(uuid) from public, anon, authenticated;
+grant execute on function fb_push_due(), fb_push_gone(text[]) to service_role;
 revoke all on function fb_setup(text,text,text,text), fb_get(text,text),
   fb_rsvp(text,text,uuid,uuid,text,text), fb_ride_offer(text,text,uuid,uuid,int,text),
   fb_ride_join(text,text,uuid,uuid,boolean), fb_task_take(text,text,text,uuid,date,uuid,boolean),
-  fb_admin(text,text,text,jsonb) from public;
+  fb_admin(text,text,text,jsonb), fb_propose(text,text,uuid,uuid,timestamptz,timestamptz,text),
+  fb_push_subscribe(text,text,uuid,jsonb,jsonb), fb_push_unsubscribe(text,text,text),
+  fb_proposal_vote(text,text,uuid,uuid,boolean) from public;
 grant execute on function fb_setup(text,text,text,text), fb_get(text,text),
   fb_rsvp(text,text,uuid,uuid,text,text), fb_ride_offer(text,text,uuid,uuid,int,text),
   fb_ride_join(text,text,uuid,uuid,boolean), fb_task_take(text,text,text,uuid,date,uuid,boolean),
-  fb_admin(text,text,text,jsonb) to anon;
+  fb_admin(text,text,text,jsonb), fb_propose(text,text,uuid,uuid,timestamptz,timestamptz,text),
+  fb_push_subscribe(text,text,uuid,jsonb,jsonb), fb_push_unsubscribe(text,text,text),
+  fb_proposal_vote(text,text,uuid,uuid,boolean) to anon;
 
 -- v1.1: Kantine nur bei Heimspielen (nur bei Teams, wo das noch nicht eingestellt ist)
 update fb_team set task_templates = (

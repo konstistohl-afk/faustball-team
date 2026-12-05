@@ -4,6 +4,7 @@ import { api, errText } from '../api.js';
 import { esc, sheet, closeSheet, toast } from '../ui.js';
 import { ymd, hm, KIND, weekStart, addDays, parseYmd, DAYS } from '../dates.js';
 import { wasThere } from '../stats.js';
+import { proposalVoters } from './events.js';
 
 const WHEN = { training: 'nur Trainings', games: 'nur Spiele & Turniere', home: 'nur Heimspiele' };
 
@@ -11,22 +12,36 @@ export function render() {
   const st = settings();
   const tpl = templates();
   const players = S.data.players;
+  const now = new Date();
+  const props = (S.data.proposals || []).filter((x) => x.status === 'pending' && new Date(S.data.events.find((e) => e.id === x.event)?.starts_at) > now);
   return `
+  ${props.length ? `<div class="section-title">Offene Zeit-Vorschläge (${props.length})</div>
+  <div class="card flat">${props.map((x) => {
+    const e = S.data.events.find((y) => y.id === x.event);
+    return `<div class="list-row"><span class="grow"><b>${esc(S.data.players.find((p) => p.id === x.player)?.name || '?')}</b>: ${KIND[e.kind]} ${new Date(e.starts_at).toLocaleDateString('de-AT', { weekday: 'short', day: 'numeric', month: 'numeric' })}
+      ${hm(new Date(e.starts_at))} → <b>${hm(new Date(x.new_start))}</b>${x.note ? `<br><span class="small dim">${esc(x.note)}</span>` : ''}
+      <br><span class="small dim">${(() => { const need = proposalVoters(x); const ok = (S.data.proposalVotes || []).filter((v) => v.proposal === x.id && v.ok && need.some((p) => p.id === v.player)).length; return `${ok} von ${need.length} einverstanden`; })()}</span></span>
+      <button class="btn sm primary" data-act="decideProposal" data-id="${x.id}" data-ok="1">Für alle annehmen</button>
+      <button class="btn sm" data-act="decideProposal" data-id="${x.id}" data-ok="0">Ablehnen</button></div>`;
+  }).join('')}</div>` : ''}
+
   <div class="section-title">Termine</div>
   <div class="card row wrap" style="gap:8px">
     <button class="btn primary grow" data-act="newEvent">+ Neuer Termin</button>
     <button class="btn grow" data-act="newSeries">Trainings-Serie</button>
   </div>
 
-  <div class="section-title"><span class="grow">Kader (${players.filter((p) => p.active).length})</span></div>
+  <div class="section-title"><span class="grow">Kader (${players.filter((p) => p.active && p.role !== 'trainer').length} Spieler${players.some((p) => p.active && p.role === 'trainer') ? ` + ${players.filter((p) => p.active && p.role === 'trainer').length} Trainer` : ''})</span></div>
   <div class="card flat">
     ${players.map((p) => `<button class="list-row" style="width:100%;background:none;border-left:0;border-right:0;border-bottom:0;text-align:left" data-act="editPlayer" data-id="${p.id}">
       <span class="grow${p.active ? '' : ' dimmer'}">${esc(p.name)}${p.id === S.me ? ' <span class="dimmer">(du)</span>' : ''}</span>
-      ${p.active ? '' : '<span class="badge gray">inaktiv</span>'}<span class="dimmer">›</span></button>`).join('')}
+      ${p.role === 'trainer' ? '<span class="badge trainer">Trainer</span>' : ''}${p.active ? '' : '<span class="badge gray">inaktiv</span>'}<span class="dimmer">›</span></button>`).join('')}
     <form class="list-row" data-submit="addPlayer">
       <input name="name" placeholder="Name hinzufügen" maxlength="40" autocomplete="off" style="min-height:38px;padding:8px 10px">
+      <select name="role" aria-label="Rolle" style="min-height:38px;padding:6px 8px;width:auto"><option value="player">Spieler</option><option value="trainer">Trainer</option></select>
       <button class="btn sm primary">Hinzufügen</button>
     </form>
+    <div class="small dim" style="padding:8px 14px 12px">Trainer sagen auch zu und ab und stehen auf jedem Termin, zählen aber nicht bei den Zusagen, in der Statistik und bei den Aufgaben.</div>
   </div>
 
   <div class="section-title"><span class="grow">Aufgaben</span><button class="link" data-act="editTemplate">+ Aufgabe</button></div>
@@ -54,6 +69,11 @@ export function render() {
       <label class="field"><span>Mind. Spieler bei Spielen</span><input name="minPlayers" type="number" min="1" max="20" value="${st.minPlayers ?? 5}"></label>
     </div>
     <label class="field"><span>Ansprechperson nach der Frist</span><input name="contact" maxlength="40" placeholder="z. B. Konsti" value="${esc(st.contact || '')}"></label>
+    <div class="small dim" style="margin:0 2px 6px">Benachrichtigungen</div>
+    <div class="grid2">
+      <label class="field"><span>„Noch abstimmen“ … h vor Frist</span><input name="remindVoteHours" type="number" min="1" max="72" value="${st.remindVoteHours ?? 12}"></label>
+      <label class="field"><span>„Training um …“ … h vorher</span><input name="remindStartHours" type="number" min="0.5" max="24" step="0.5" value="${st.remindStartHours ?? 3}"></label>
+    </div>
     <button class="btn primary block">Speichern</button>
   </form>
 
@@ -137,7 +157,7 @@ export function openEventForm(e, series = false) {
 
 export function openAttendance(e) {
   const rs = S.data.rsvps.filter((r) => r.event === e.id);
-  const ps = S.data.players.filter((p) => p.active || rs.some((r) => r.player === p.id));
+  const ps = S.data.players.filter((p) => p.role !== 'trainer' && (p.active || rs.some((r) => r.player === p.id)));
   sheet('Wer war da?', `<p class="small dim" style="margin-top:-6px">${KIND[e.kind]} am ${new Date(e.starts_at).toLocaleDateString('de-AT')}. Vorausgefüllt mit den Zusagen.</p>
     <div class="card flat">${ps.map((p) => {
       const r = rs.find((x) => x.player === p.id);
@@ -178,20 +198,26 @@ export const actions = {
     act(api.admin(S.auth, 'event_delete', { id: el.dataset.ev }), 'Gelöscht');
   },
   addPlayer(form) {
-    const name = String(new FormData(form).get('name') || '').trim();
+    const fd = new FormData(form);
+    const name = String(fd.get('name') || '').trim();
     if (!name) return;
-    act(api.admin(S.auth, 'player_save', { name }), name + ' hinzugefügt');
+    const role = fd.get('role') === 'trainer' ? 'trainer' : 'player';
+    act(api.admin(S.auth, 'player_save', { name, role }), `${name} als ${role === 'trainer' ? 'Trainer' : 'Spieler'} hinzugefügt`);
   },
   editPlayer(el) {
     const p = S.data.players.find((x) => x.id === el.dataset.id);
     sheet(p.name, `
       <label class="field"><span>Name</span><input name="name" maxlength="40" required value="${esc(p.name)}"></label>
+      <div class="card flat" style="margin-bottom:12px">
+        <label class="list-row"><span class="grow">Spieler<br><span class="small dim">zählt bei Zusagen, Statistik und Aufgaben</span></span><input type="radio" name="role" value="player" ${p.role !== 'trainer' ? 'checked' : ''}></label>
+        <label class="list-row"><span class="grow">Trainer<br><span class="small dim">sichtbar auf jedem Termin, zählt aber nicht mit</span></span><input type="radio" name="role" value="trainer" ${p.role === 'trainer' ? 'checked' : ''}></label>
+      </div>
       <label class="list-row card" style="padding:12px 14px"><span class="grow">Aktiv im Kader<br><span class="small dim">Inaktive bekommen keine Termine und Aufgaben mehr, ihre Statistik bleibt.</span></span>
         <span class="switch"><input type="checkbox" name="active" ${p.active ? 'checked' : ''}><span></span></span></label>`, {
       danger: 'Spieler löschen',
       onDanger: () => confirm(`${p.name} samt allen Zusagen löschen? Für Pausen lieber „inaktiv“ nehmen.`)
         ? act(api.admin(S.auth, 'player_delete', { id: p.id }), 'Gelöscht') : false,
-      onSubmit: (f) => act(api.admin(S.auth, 'player_save', { id: p.id, name: f.name.value, active: f.active.checked }), 'Gespeichert'),
+      onSubmit: (f) => act(api.admin(S.auth, 'player_save', { id: p.id, name: f.name.value, active: f.active.checked, role: new FormData(f).get('role') }), 'Gespeichert'),
     });
   },
   editTemplate(el) {
@@ -240,7 +266,8 @@ export const actions = {
     const st = settings();
     const num = (x, d) => (x === '' || isNaN(Number(x)) ? d : Number(x));
     const next = { ...st, deadlines: { training: num(v.d_training, 0), spiel: num(v.d_spiel, 0), turnier: num(v.d_turnier, 0) },
-      seasonStart: v.seasonStart || null, minPlayers: num(v.minPlayers, 5), contact: v.contact.trim() };
+      seasonStart: v.seasonStart || null, minPlayers: num(v.minPlayers, 5), contact: v.contact.trim(),
+      remindVoteHours: Math.round(num(v.remindVoteHours, 12)), remindStartHours: num(v.remindStartHours, 3) };
     act(api.admin(S.auth, 'settings_save', { name: v.name, settings: next }), 'Gespeichert');
   },
   async copyLink() {

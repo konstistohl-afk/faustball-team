@@ -48,6 +48,11 @@ export const api = {
   taskTake: (a, template, event, week, player, take) =>
     rpc('fb_task_take', { ...auth(a), p_template: template, p_event: event, p_week: week, p_player: player, p_take: take }),
   admin: (a, action, payload) => rpc('fb_admin', { ...auth(a), p_action: action, p: payload }),
+  propose: (a, event, player, start, end, note) =>
+    rpc('fb_propose', { ...auth(a), p_event: event, p_player: player, p_start: start, p_end: end, p_note: note }),
+  proposalVote: (a, proposal, player, ok) => rpc('fb_proposal_vote', { ...auth(a), p_proposal: proposal, p_player: player, p_ok: ok }),
+  pushSubscribe: (a, player, sub, prefs) => rpc('fb_push_subscribe', { ...auth(a), p_player: player, p_sub: sub, p_prefs: prefs }),
+  pushUnsubscribe: (a, endpoint) => rpc('fb_push_unsubscribe', { ...auth(a), p_endpoint: endpoint }),
 };
 
 function auth(a) { return { p_code: a.code, p_pin: a.pin }; }
@@ -71,5 +76,8 @@ export const ERRORS = {
   offline: 'Keine Verbindung.',
   'not-configured': 'Supabase ist noch nicht eingetragen (js/config.js).',
   'not-found': 'Nicht gefunden, bitte neu laden.',
+  past: 'Der Termin hat schon angefangen.',
+  decided: 'Über den Vorschlag ist schon entschieden.',
+  demo: 'In der Demo gibt es keine Benachrichtigungen.',
 };
 export const errText = (e) => ERRORS[e?.code] || ('Fehler: ' + (e?.code || e?.message || e));

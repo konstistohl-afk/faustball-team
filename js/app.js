@@ -51,7 +51,10 @@ function syncUrl() {
 export const isAdmin = () => !!S.data?.admin;
 export const settings = () => ({ deadlines: { training: 3, spiel: 24, turnier: 48 }, minPlayers: 5, contact: '', ...(S.data?.team?.settings || {}) });
 export const playerName = (id) => S.data?.players.find((p) => p.id === id)?.name || '?';
-export const activePlayers = () => (S.data?.players || []).filter((p) => p.active);
+export const isTrainer = (p) => (typeof p === 'string' ? S.data?.players.find((x) => x.id === p) : p)?.role === 'trainer';
+/** Aktive Spieler (ohne Trainer): zählen bei Zusagen, Statistik und Aufgaben. */
+export const activePlayers = () => (S.data?.players || []).filter((p) => p.active && p.role !== 'trainer');
+export const activeTrainers = () => (S.data?.players || []).filter((p) => p.active && p.role === 'trainer');
 export const templates = () => S.data?.team?.taskTemplates || [];
 export const shareLink = () => (SITE_URL && !DEMO ? SITE_URL : location.origin + location.pathname) + '?t=' + encodeURIComponent(S.auth.code) + (DEMO ? '&demo=1' : '');
 
