@@ -5,6 +5,8 @@ import { esc, sheet, closeSheet, toast } from '../ui.js';
 import { ymd, hm, KIND, weekStart, addDays, parseYmd, DAYS } from '../dates.js';
 import { wasThere } from '../stats.js';
 
+const WHEN = { training: 'nur Trainings', games: 'nur Spiele & Turniere', home: 'nur Heimspiele' };
+
 export function render() {
   const st = settings();
   const tpl = templates();
@@ -32,7 +34,7 @@ export function render() {
     ${tpl.map((t) => `<div class="list-row">
       <button class="grow" style="background:none;border:0;text-align:left;padding:0" data-act="editTemplate" data-id="${t.id}">
         <div>${esc(t.name)}</div>
-        <div class="small dim">${t.scope === 'week' ? 'pro Woche' : 'pro Termin'}${t.scope === 'week' && t.rotation ? ' · automatische Rotation' : ''}</div>
+        <div class="small dim">${t.scope === 'week' ? 'pro Woche' : 'pro Termin' + (WHEN[t.when || 'all'] ? ' · ' + WHEN[t.when || 'all'] : '')}${t.scope === 'week' && t.rotation ? ' · automatische Rotation' : ''}</div>
       </button>
       ${t.scope === 'week' ? `<button class="btn sm" data-act="rotate" data-id="${t.id}">Einteilen</button>` : ''}
     </div>`).join('') || '<div class="empty">Noch keine Aufgaben.</div>'}
@@ -88,6 +90,8 @@ export function openEventForm(e, series = false) {
     <label class="field"><span>Ort</span><input name="location" maxlength="120" value="${esc(e?.location ?? (kind === 'training' ? st.lastLocation || '' : ''))}"></label>
     <label class="field"><span>Treffpunkt / Abfahrt</span><input name="meet" maxlength="120" value="${esc(e?.meet || '')}"></label>
     <label class="field"><span>Notiz</span><input name="note" maxlength="300" value="${esc(e?.note || '')}"></label>
+    ${series ? '' : `<label class="list-row card" data-home style="padding:12px 14px;margin-bottom:12px${kind === 'training' ? ';display:none' : ''}"><span class="grow">Heimspiel<br><span class="small dim">bei uns, z. B. mit Kantine</span></span>
+      <span class="switch"><input type="checkbox" name="home" ${e?.home ? 'checked' : ''}><span></span></span></label>`}
     <label class="field"><span>Eigene Frist in Stunden (leer = Standard)</span><input name="deadline" type="number" min="0" max="336" step="0.5" value="${e?.deadline_hours ?? ''}" placeholder="Standard"></label>
     ${e ? `<button type="button" class="link red" data-act="deleteEvent" data-ev="${e.id}">Termin endgültig löschen</button>` : ''}`,
   {
@@ -101,7 +105,7 @@ export function openEventForm(e, series = false) {
         let en = v.end ? new Date(`${day}T${v.end}`) : null;
         if (en && en <= s) en = new Date(en.getTime() + 864e5);
         return { kind: v.kind, title: v.title, starts_at: s.toISOString(), ends_at: en ? en.toISOString() : null,
-          location: v.location, meet: v.meet, note: v.note, deadline_hours: v.deadline === '' ? null : Number(v.deadline) };
+          location: v.location, meet: v.meet, note: v.note, home: v.kind !== 'training' && v.home === 'on', deadline_hours: v.deadline === '' ? null : Number(v.deadline) };
       };
       if (series) {
         const wds = new FormData(f).getAll('wd').map(Number);
@@ -125,6 +129,7 @@ export function openEventForm(e, series = false) {
   });
   form.querySelectorAll('input[name=kind]').forEach((r) => r.addEventListener('change', () => {
     syncSeg();
+    const hr = form.querySelector('[data-home]'); if (hr) hr.style.display = r.value === 'training' ? 'none' : '';
     if (!e) { form.start.value = def[r.value][0]; form.end.value = def[r.value][1]; }
   }));
   syncSeg();
@@ -198,6 +203,9 @@ export const actions = {
         <label class="list-row"><span class="grow">Pro Termin<br><span class="small dim">bei jedem Training/Spiel einzeln</span></span><input type="radio" name="scope" value="event" ${t?.scope !== 'week' ? 'checked' : ''}></label>
         <label class="list-row"><span class="grow">Pro Woche<br><span class="small dim">eine Person für die ganze Woche (Mo–So)</span></span><input type="radio" name="scope" value="week" ${t?.scope === 'week' ? 'checked' : ''}></label>
       </div>
+      <label class="field mt"><span>Bei welchen Terminen (nur „pro Termin“)</span><select name="when">
+        ${Object.entries({ all: 'Alle Termine', training: 'Nur Trainings', games: 'Nur Spiele & Turniere', home: 'Nur Heimspiele' }).map(([k, l]) => `<option value="${k}" ${(t?.when || 'all') === k ? 'selected' : ''}>${l}</option>`).join('')}
+      </select></label>
       <label class="list-row card mt" style="padding:12px 14px"><span class="grow">Automatische Rotation<br><span class="small dim">Nur bei „pro Woche“: reihum durch den Kader, 8 Wochen im Voraus</span></span>
         <span class="switch"><input type="checkbox" name="rotation" ${t?.rotation ? 'checked' : ''}><span></span></span></label>`, {
       danger: t ? 'Aufgabe löschen' : null,
@@ -205,7 +213,7 @@ export const actions = {
       onSubmit: (f) => {
         const name = f.name.value.trim(); if (!name) return false;
         const scope = new FormData(f).get('scope') || 'event';
-        const item = { id: t?.id || 't' + Date.now().toString(36), name, scope, rotation: scope === 'week' && f.rotation.checked };
+        const item = { id: t?.id || 't' + Date.now().toString(36), name, scope, rotation: scope === 'week' && f.rotation.checked, when: scope === 'week' ? 'all' : f.when.value };
         const next = t ? list.map((x) => (x.id === t.id ? item : x)) : [...list, item];
         return act(api.admin(S.auth, 'settings_save', { taskTemplates: next }), 'Gespeichert').then(async (ok) => {
           if (ok && item.rotation && (await autoRotate())) act(Promise.resolve(), 'Wochen eingeteilt');

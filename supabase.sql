@@ -39,6 +39,8 @@ create table if not exists fb_event (
   updated_at           timestamptz not null default now()
 );
 create index if not exists fb_event_team_start on fb_event(team, starts_at);
+-- v1.1: Heimspiel/Heimturnier
+alter table fb_event add column if not exists home boolean not null default false;
 
 create table if not exists fb_rsvp (
   event      uuid not null references fb_event(id) on delete cascade,
@@ -129,7 +131,7 @@ begin
   values (p_code, coalesce(nullif(trim(p_name), ''), 'Mein Team'), fb_hash(p_code, p_pin), fb_hash(p_code, p_admin_pin),
     '[{"id":"baelle","name":"Bälle mitbringen","scope":"event","rotation":false},
       {"id":"dressen","name":"Dressen waschen","scope":"week","rotation":true},
-      {"id":"kantine","name":"Kantine","scope":"event","rotation":false}]');
+      {"id":"kantine","name":"Kantine","scope":"event","rotation":false,"when":"home"}]');
   return jsonb_build_object('ok', true);
 end $$;
 
@@ -287,14 +289,15 @@ begin
       update fb_event set kind = ev->>'kind', title = left(coalesce(ev->>'title',''),80),
         starts_at = (ev->>'starts_at')::timestamptz, ends_at = nullif(ev->>'ends_at','')::timestamptz,
         location = left(coalesce(ev->>'location',''),120), meet = left(coalesce(ev->>'meet',''),120),
-        note = left(coalesce(ev->>'note',''),300), deadline_hours = nullif(ev->>'deadline_hours','')::numeric, updated_at = now()
+        note = left(coalesce(ev->>'note',''),300), deadline_hours = nullif(ev->>'deadline_hours','')::numeric,
+        home = ev->>'kind' <> 'training' and coalesce((ev->>'home')::boolean, false), updated_at = now()
       where id = (ev->>'id')::uuid and team = p_code returning id into nid;
       if ev->>'kind' = 'training' then delete from fb_ride where event = nid; end if;
     else
-      insert into fb_event(team, kind, title, starts_at, ends_at, location, meet, note, deadline_hours)
+      insert into fb_event(team, kind, title, starts_at, ends_at, location, meet, note, deadline_hours, home)
       values (p_code, ev->>'kind', left(coalesce(ev->>'title',''),80), (ev->>'starts_at')::timestamptz, nullif(ev->>'ends_at','')::timestamptz,
         left(coalesce(ev->>'location',''),120), left(coalesce(ev->>'meet',''),120), left(coalesce(ev->>'note',''),300),
-        nullif(ev->>'deadline_hours','')::numeric)
+        nullif(ev->>'deadline_hours','')::numeric, ev->>'kind' <> 'training' and coalesce((ev->>'home')::boolean, false))
       returning id into nid;
     end if;
     return jsonb_build_object('ok', true, 'id', nid);
@@ -303,10 +306,10 @@ begin
     if jsonb_array_length(p->'events') > 120 then return jsonb_build_object('error','too-many'); end if;
     for ev in select * from jsonb_array_elements(p->'events') loop
       if ev->>'kind' not in ('training','spiel','turnier') then continue; end if;
-      insert into fb_event(team, kind, title, starts_at, ends_at, location, meet, note, deadline_hours)
+      insert into fb_event(team, kind, title, starts_at, ends_at, location, meet, note, deadline_hours, home)
       values (p_code, ev->>'kind', left(coalesce(ev->>'title',''),80), (ev->>'starts_at')::timestamptz, nullif(ev->>'ends_at','')::timestamptz,
         left(coalesce(ev->>'location',''),120), left(coalesce(ev->>'meet',''),120), left(coalesce(ev->>'note',''),300),
-        nullif(ev->>'deadline_hours','')::numeric);
+        nullif(ev->>'deadline_hours','')::numeric, ev->>'kind' <> 'training' and coalesce((ev->>'home')::boolean, false));
     end loop;
     return jsonb_build_object('ok', true);
 
@@ -420,3 +423,9 @@ grant execute on function fb_setup(text,text,text,text), fb_get(text,text),
   fb_rsvp(text,text,uuid,uuid,text,text), fb_ride_offer(text,text,uuid,uuid,int,text),
   fb_ride_join(text,text,uuid,uuid,boolean), fb_task_take(text,text,text,uuid,date,uuid,boolean),
   fb_admin(text,text,text,jsonb) to anon;
+
+-- v1.1: Kantine nur bei Heimspielen (nur bei Teams, wo das noch nicht eingestellt ist)
+update fb_team set task_templates = (
+  select jsonb_agg(case when x->>'id' = 'kantine' and not (x ? 'when') then x || '{"when":"home"}' else x end)
+  from jsonb_array_elements(task_templates) x)
+where exists (select 1 from jsonb_array_elements(task_templates) x where x->>'id' = 'kantine' and not (x ? 'when'));

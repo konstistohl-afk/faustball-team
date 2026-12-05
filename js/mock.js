@@ -13,7 +13,7 @@ function seed() {
   const at = (days, h, m = 0) => { const d = new Date(); d.setDate(d.getDate() + days); d.setHours(h, m, 0, 0); return d; };
   const add = (kind, start, durH, extra = {}) => {
     const e = { id: uid(), kind, title: '', starts_at: start.toISOString(), ends_at: new Date(start.getTime() + durH * 3600e3).toISOString(),
-      location: kind === 'training' ? 'Turnhalle Drösing' : '', meet: '', note: '', deadline_hours: null, cancelled: false,
+      location: kind === 'training' ? 'Turnhalle Drösing' : '', meet: '', note: '', deadline_hours: null, cancelled: false, home: false,
       attendance_confirmed: false, updated_at: now().toISOString(), ...extra };
     events.push(e); return e;
   };
@@ -44,7 +44,7 @@ function seed() {
   const t1 = add('training', soon, 1.5, { note: 'Fängt in 1 h an: Frist (3 h) ist schon abgelaufen' });
   const t2 = add('training', at(2, 18, 30), 1.5);
   const t3 = add('training', at(4, 18, 30), 1.5);
-  const g1 = add('spiel', at(6, 14, 0), 4, { title: '2. Landesliga vs. ASKÖ Laa', location: 'Sportplatz Laa/Thaya', meet: '12:30 Parkplatz Turnhalle' });
+  const g1 = add('spiel', at(6, 14, 0), 4, { title: '2. Landesliga vs. ASKÖ Laa', location: 'Sportplatz Drösing', meet: '13:15 am Platz', home: true });
   const g2 = add('turnier', at(13, 9, 0), 8, { title: 'Hallenturnier Wolkersdorf', location: 'Sporthalle Wolkersdorf', meet: '7:45 Parkplatz Turnhalle', note: 'Jause mitnehmen' });
   [t1, t2].forEach((e) => players.forEach((p, i) => {
     if (i < 6) rsvps.push({ event: e.id, player: p.id, status: 'yes', reason: '', attended: null, updated_at: now().toISOString() });
@@ -69,7 +69,7 @@ function seed() {
       taskTemplates: [
         { id: 'baelle', name: 'Bälle mitbringen', scope: 'event', rotation: false },
         { id: 'dressen', name: 'Dressen waschen', scope: 'week', rotation: true },
-        { id: 'kantine', name: 'Kantine', scope: 'event', rotation: false },
+        { id: 'kantine', name: 'Kantine', scope: 'event', rotation: false, when: 'home' },
         { id: 'halle', name: 'Halle aufsperren', scope: 'week', rotation: false },
       ],
     },
@@ -191,7 +191,7 @@ const fns = {
     const evFields = (src) => ({
       kind: src.kind, title: (src.title || '').slice(0, 80), starts_at: new Date(src.starts_at).toISOString(),
       ends_at: src.ends_at ? new Date(src.ends_at).toISOString() : null, location: src.location || '', meet: src.meet || '',
-      note: src.note || '', deadline_hours: src.deadline_hours === '' || src.deadline_hours == null ? null : Number(src.deadline_hours),
+      note: src.note || '', home: src.kind !== 'training' && !!src.home, deadline_hours: src.deadline_hours === '' || src.deadline_hours == null ? null : Number(src.deadline_hours),
       updated_at: now().toISOString(),
     });
     switch (p_action) {

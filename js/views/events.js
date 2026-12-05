@@ -8,6 +8,15 @@ import { openEventForm, openAttendance } from './team.js';
 
 const REASONS = ['Arbeit', 'krank', 'verletzt', 'Uni/Schule', 'Urlaub', 'privat'];
 
+/** Gilt eine Aufgaben-Vorlage für diesen Termin? (when: all | training | games | home) */
+export const taskFits = (t, e) => {
+  const w = t.when || 'all';
+  if (w === 'training') return e.kind === 'training';
+  if (w === 'games') return e.kind !== 'training';
+  if (w === 'home') return e.kind !== 'training' && !!e.home;
+  return true;
+};
+
 const endOf = (e) => (e.ends_at ? new Date(e.ends_at) : new Date(new Date(e.starts_at).getTime() + 2 * 3600e3));
 
 export function render() {
@@ -61,7 +70,7 @@ function card(e, now, isPast = false) {
     <div class="ev-head">
       <div class="ev-date"><div class="m">${MONTHS[d.getMonth()]}</div><div class="d">${d.getDate()}</div></div>
       <div class="grow">
-        <div class="ev-title"><span class="badge ${e.kind}">${KIND[e.kind]}</span>${e.cancelled ? '<span class="badge cancel">Abgesagt</span>' : ''}${e.kind === 'training' && !e.title ? '' : esc(title)}</div>
+        <div class="ev-title"><span class="badge ${e.kind}">${KIND[e.kind]}</span>${e.home && e.kind !== 'training' ? '<span class="badge gray">Heim</span>' : ''}${e.cancelled ? '<span class="badge cancel">Abgesagt</span>' : ''}${e.kind === 'training' && !e.title ? '' : esc(title)}</div>
         <div class="ev-meta">${meta}</div>
         ${e.meet ? `<div class="ev-meta">Treffpunkt: ${esc(e.meet)}</div>` : ''}
         ${e.note ? `<div class="ev-meta">${esc(e.note)}</div>` : ''}
@@ -145,7 +154,7 @@ function rides(e) {
 }
 
 function eventTasks(e) {
-  const tpl = templates().filter((t) => t.scope !== 'week');
+  const tpl = templates().filter((t) => t.scope !== 'week' && taskFits(t, e));
   if (!tpl.length) return '';
   const adm = isAdmin();
   return `<div class="sub"><div class="sub-t">Aufgaben</div>

@@ -1,5 +1,6 @@
 // Faustball Team: Zustand, Laden, Rendern, Aktionen.
 import { api, DEMO, configured, errText } from './api.js';
+import { SITE_URL } from './config.js';
 import { toast, sheetOpen } from './ui.js';
 import * as start from './views/start.js';
 import * as events from './views/events.js';
@@ -25,14 +26,26 @@ export const S = {
 
 // Team-Link ?t=<code> übernehmen
 {
+  const t = new URL(location.href).searchParams.get('t');
+  if (t && /^[A-Za-z0-9_-]{6,64}$/.test(t)) joinTeam(t, false);
+  else syncUrl();
+}
+
+/** Team-Code merken (aus Link oder eingefügt). */
+export function joinTeam(code, rerender = true) {
+  if (code !== S.auth.code) { S.auth = { code, pin: null }; S.me = null; store.set('pin', null); store.set('me', null); }
+  store.set('code', code);
+  syncUrl();
+  if (rerender) render();
+}
+
+/** Der Team-Code bleibt in der Adresse (?t=…). So nimmt „Zum Home-Bildschirm“ am iPhone das Team mit,
+    denn die Home-Bildschirm-App hat einen eigenen, leeren Speicher. */
+function syncUrl() {
+  if (DEMO) return;
   const url = new URL(location.href);
-  const t = url.searchParams.get('t');
-  if (t && /^[A-Za-z0-9_-]{6,64}$/.test(t)) {
-    if (t !== S.auth.code) { S.auth = { code: t, pin: null }; S.me = null; store.set('pin', null); store.set('me', null); }
-    store.set('code', t);
-    url.searchParams.delete('t');
-    history.replaceState(null, '', url.pathname + url.search + url.hash);
-  }
+  if (S.auth.code) url.searchParams.set('t', S.auth.code); else url.searchParams.delete('t');
+  if (url.href !== location.href) history.replaceState(null, '', url.pathname + url.search + url.hash);
 }
 
 export const isAdmin = () => !!S.data?.admin;
@@ -40,11 +53,12 @@ export const settings = () => ({ deadlines: { training: 3, spiel: 24, turnier: 4
 export const playerName = (id) => S.data?.players.find((p) => p.id === id)?.name || '?';
 export const activePlayers = () => (S.data?.players || []).filter((p) => p.active);
 export const templates = () => S.data?.team?.taskTemplates || [];
-export const shareLink = () => location.origin + location.pathname + '?t=' + encodeURIComponent(S.auth.code) + (DEMO ? '&demo=1' : '');
+export const shareLink = () => (SITE_URL && !DEMO ? SITE_URL : location.origin + location.pathname) + '?t=' + encodeURIComponent(S.auth.code) + (DEMO ? '&demo=1' : '');
 
 export function setAuth(code, pin) {
   S.auth = { code, pin };
   store.set('code', code); store.set('pin', pin);
+  syncUrl();
 }
 export function setMe(id) { S.me = id; store.set('me', id); }
 export function logout() {

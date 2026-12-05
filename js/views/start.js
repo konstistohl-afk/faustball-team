@@ -1,5 +1,5 @@
 // Einstieg: nicht eingerichtet · neues Team · PIN · „Wer bist du?“
-import { S, render, load, setAuth, setMe, setTab, activePlayers } from '../app.js';
+import { S, render, load, setAuth, setMe, setTab, activePlayers, joinTeam } from '../app.js';
 import { api, DEMO, errText } from '../api.js';
 import { esc, toast } from '../ui.js';
 
@@ -19,17 +19,22 @@ export function notConfigured() {
 }
 
 export function noTeam() {
-  return hero('Neues Team', 'Leg euer Team an. Danach bekommst du einen Link für die Mannschaft.') + `
+  return hero('Team beitreten', 'Füg den Team-Link ein, den du in der Gruppe bekommen hast.') + `
+    <form class="card" data-submit="joinTeam">
+      <label class="field"><span>Team-Link</span><input name="link" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://…github.io/faustball-team/?t=…"></label>
+      <button class="btn primary block">Weiter</button>
+    </form>
+    <p class="small dim center" style="margin-top:-2px">Tipp fürs iPhone: Team-Link in Safari öffnen, dann „Teilen → Zum Home-Bildschirm“.<br>Die App kennt dann euer Team, du gibst nur einmal die PIN ein.</p>
+    <div class="section-title" style="margin-top:28px">Trainer: neues Team</div>
     <form class="card" data-submit="createTeam">
       <label class="field"><span>Teamname</span><input name="name" required placeholder="z. B. ÖTB Drösing 1" maxlength="60"></label>
       <div class="grid2">
         <label class="field"><span>Spieler-PIN (für alle)</span><input name="pin" inputmode="numeric" pattern="[0-9]*" minlength="4" maxlength="8" required placeholder="4–8 Ziffern"></label>
         <label class="field"><span>Admin-PIN (nur du)</span><input name="admin" inputmode="numeric" pattern="[0-9]*" minlength="4" maxlength="8" required placeholder="4–8 Ziffern"></label>
       </div>
-      <button class="btn primary block">Team anlegen</button>
+      <button class="btn block">Team anlegen</button>
     </form>
-    <p class="small dim center">Du bist Spieler? Dann öffne den Link, den du vom Trainer bekommen hast.<br>
-    <a href="${demoUrl()}" class="link">Demo ansehen</a></p>`;
+    <p class="small dim center"><a href="${demoUrl()}" class="link">Demo ansehen</a></p>`;
 }
 
 export function pin() {
@@ -51,6 +56,12 @@ export function pick() {
 const rand = () => Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => 'abcdefghjkmnpqrstuvwxyz23456789'[b % 31]).join('');
 
 export const actions = {
+  joinTeam(form) {
+    const v = String(new FormData(form).get('link') || '').trim();
+    const m = v.match(/[?&]t=([A-Za-z0-9_-]{6,64})/) || v.match(/^([A-Za-z0-9_-]{6,64})$/);
+    if (!m) { toast('Das sieht nicht wie ein Team-Link aus'); return; }
+    joinTeam(m[1]);
+  },
   async createTeam(form) {
     const f = Object.fromEntries(new FormData(form));
     if (!/^\d{4,8}$/.test(f.pin) || !/^\d{4,8}$/.test(f.admin)) { toast('PINs: 4 bis 8 Ziffern'); return; }
@@ -73,7 +84,9 @@ export const actions = {
   },
   otherTeam() {
     if (!confirm('Dieses Team auf dem Gerät vergessen?')) return;
-    localStorage.removeItem('fbteam.code'); S.auth = { code: null, pin: null }; render();
+    localStorage.removeItem('fbteam.code'); S.auth = { code: null, pin: null };
+    const url = new URL(location.href); url.searchParams.delete('t'); history.replaceState(null, '', url.pathname + url.search);
+    render();
   },
   pickMe(el) { setMe(el.dataset.id); setTab('termine'); },
 };
