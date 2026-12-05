@@ -1,5 +1,5 @@
 // Trainings-Analyse: Anwesenheit pro Spieler aus Zusagen + Admin-Korrekturen.
-import { weekStart, addDays, ymd, parseYmd } from './dates.js';
+import { weekStart, addDays, ymd, parseYmd, viennaDate } from './dates.js';
 
 /** War der Spieler da? Korrektur (attended) hat Vorrang, sonst zählt die Zusage. */
 export function wasThere(r) {
@@ -17,10 +17,10 @@ export function rangeStart(range, settings) {
 export function computeStats(data, range) {
   const now = Date.now();
   const from = rangeStart(range, data.team.settings);
-  const fromT = from ? parseYmd(from).getTime() : -Infinity;
+  const fromT = from ? viennaDate(from).getTime() : -Infinity;
   const past = data.events.filter((e) => !e.cancelled && new Date(e.starts_at).getTime() < now && new Date(e.starts_at).getTime() >= fromT);
   const trainings = past.filter((e) => e.kind === 'training');
-  const games = past.filter((e) => e.kind !== 'training');
+  const games = past.filter((e) => e.kind === 'spiel' || e.kind === 'turnier');
   const byKey = new Map(data.rsvps.map((r) => [r.event + '|' + r.player, r]));
   const get = (e, p) => byKey.get(e.id + '|' + p.id);
 
@@ -70,15 +70,20 @@ export function computeStats(data, range) {
   };
 }
 
-/** Wer hat wie oft Aufgaben übernommen (für faire Verteilung) */
+/** Wer hat wie oft Aufgaben übernommen (für faire Verteilung): {done, planned} pro Spieler.
+    done = vergangene Termine und Wochen bis inkl. dieser Woche, planned = schon eingeteilt für später.
+    Einteilungen gelöschter Aufgaben zählen nicht. */
 export function taskCounts(data, from) {
-  const counts = new Map(data.players.filter((p) => p.role !== 'trainer').map((p) => [p.id, 0]));
-  const evStart = new Map(data.events.map((e) => [e.id, e.starts_at.slice(0, 10)]));
+  const counts = new Map(data.players.filter((p) => p.role !== 'trainer').map((p) => [p.id, { done: 0, planned: 0 }]));
+  const tpl = new Set((data.team.taskTemplates || []).map((t) => t.id));
+  const evStart = new Map(data.events.filter((e) => !e.cancelled).map((e) => [e.id, ymd(new Date(e.starts_at))]));
+  const today = ymd(new Date()); const thisWeek = weekStart();
   for (const k of data.tasks) {
-    if (!k.player) continue;
+    if (!k.player || !tpl.has(k.template) || !counts.has(k.player)) continue;
     const day = k.week_start || evStart.get(k.event);
-    if (from && day && day < from) continue;
-    counts.set(k.player, (counts.get(k.player) || 0) + 1);
+    if (!day || (from && day < from)) continue;
+    const done = k.week_start ? k.week_start <= thisWeek : day <= today;
+    counts.get(k.player)[done ? 'done' : 'planned']++;
   }
   return counts;
 }

@@ -1,6 +1,6 @@
 // Demo-Backend: bildet supabase.sql im Browser nach (localStorage), damit sich die App
 // ohne Supabase vollständig ausprobieren lässt. Team-Code „demo“, Spieler-PIN 1234, Admin-PIN 9999.
-import { weekStart, addDays, ymd } from './dates.js';
+import { weekStart, addDays, ymd, viennaDate } from './dates.js';
 
 const KEY = 'fbteam-demo-db';
 const uid = () => crypto.randomUUID();
@@ -11,7 +11,7 @@ function seed() {
   const players = names.map((name, i) => ({ id: uid(), name, active: true, sort: i, role: 'player', created_at: now().toISOString() }));
   const trainers = ['Hans', 'Maria'].map((name, i) => ({ id: uid(), name, active: true, sort: 100 + i, role: 'trainer', created_at: now().toISOString() }));
   const events = []; const rsvps = []; const tasks = [];
-  const at = (days, h, m = 0) => { const d = new Date(); d.setDate(d.getDate() + days); d.setHours(h, m, 0, 0); return d; };
+  const at = (days, h, m = 0) => viennaDate(addDays(ymd(new Date()), days), `${h}:${m}`);
   const add = (kind, start, durH, extra = {}) => {
     const e = { id: uid(), kind, title: '', starts_at: start.toISOString(), ends_at: new Date(start.getTime() + durH * 3600e3).toISOString(),
       location: kind === 'training' ? 'Turnhalle Drösing' : '', meet: '', note: '', deadline_hours: null, cancelled: false, home: false,
@@ -46,6 +46,7 @@ function seed() {
   const t2 = add('training', at(2, 18, 30), 1.5);
   const t3 = add('training', at(4, 18, 30), 1.5);
   const g1 = add('spiel', at(6, 14, 0), 4, { title: '2. Landesliga vs. ASKÖ Laa', location: 'Sportplatz Drösing', meet: '13:15 am Platz', home: true });
+  add('event', at(9, 20, 0), 3, { title: 'Public Viewing Champions League', location: 'Vereinsheim', note: 'Jeder bringt was zum Knabbern mit' });
   const g2 = add('turnier', at(13, 9, 0), 8, { title: 'Hallenturnier Wolkersdorf', location: 'Sporthalle Wolkersdorf', meet: '7:45 Parkplatz Turnhalle', note: 'Jause mitnehmen' });
   [t1, t2].forEach((e) => players.forEach((p, i) => {
     if (i < 6) rsvps.push({ event: e.id, player: p.id, status: 'yes', reason: '', attended: null, updated_at: now().toISOString() });
@@ -255,7 +256,7 @@ const fns = {
     const evFields = (src) => ({
       kind: src.kind, title: (src.title || '').slice(0, 80), starts_at: new Date(src.starts_at).toISOString(),
       ends_at: src.ends_at ? new Date(src.ends_at).toISOString() : null, location: src.location || '', meet: src.meet || '',
-      note: src.note || '', home: src.kind !== 'training' && !!src.home, deadline_hours: src.deadline_hours === '' || src.deadline_hours == null ? null : Number(src.deadline_hours),
+      note: src.note || '', home: (src.kind === 'spiel' || src.kind === 'turnier') && !!src.home, deadline_hours: src.deadline_hours === '' || src.deadline_hours == null ? null : Number(src.deadline_hours),
       updated_at: now().toISOString(),
     });
     switch (p_action) {
@@ -287,7 +288,7 @@ const fns = {
       case 'settings_save':
         if (p.name) t.name = p.name.trim().slice(0, 60);
         if (p.settings) t.settings = p.settings;
-        if (p.taskTemplates) t.taskTemplates = p.taskTemplates;
+        if (p.taskTemplates) { t.taskTemplates = p.taskTemplates; db.tasks = db.tasks.filter((k) => p.taskTemplates.some((x) => x.id === k.template)); }
         save(); return ok();
       case 'pin_change':
         if ((p.pin || '').length >= 4) t.pin = p.pin;
@@ -301,6 +302,7 @@ const fns = {
       case 'rotate': {
         const ps = db.players.filter((x) => x.active && x.role !== 'trainer').sort((a, b) => a.sort - b.sort || a.name.localeCompare(b.name)).map((x) => x.id);
         if (!ps.length) return err('no-players');
+        if (p.replan) db.tasks = db.tasks.filter((k) => !(k.template === p.template && k.week_start && k.week_start >= p.from));
         const prev = db.tasks.filter((k) => k.template === p.template && k.week_start && k.player && k.week_start < p.from)
           .sort((a, b) => b.week_start.localeCompare(a.week_start))[0];
         let idx = prev ? ps.indexOf(prev.player) : -1;

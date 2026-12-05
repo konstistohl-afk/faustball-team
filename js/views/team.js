@@ -2,11 +2,11 @@
 import { S, act, settings, templates, activePlayers, shareLink, isAdmin, setAuth } from '../app.js';
 import { api, errText } from '../api.js';
 import { esc, sheet, closeSheet, toast } from '../ui.js';
-import { ymd, hm, KIND, weekStart, addDays, parseYmd, DAYS } from '../dates.js';
+import { ymd, hm, KIND, weekStart, addDays, parseYmd, viennaDate, DAYS } from '../dates.js';
 import { wasThere } from '../stats.js';
 import { proposalVoters } from './events.js';
 
-const WHEN = { training: 'nur Trainings', games: 'nur Spiele & Turniere', home: 'nur Heimspiele' };
+const WHEN = { training: 'nur Trainings', games: 'nur Spiele & Turniere', home: 'nur Heimspiele', events: 'nur Events' };
 
 export function render() {
   const st = settings();
@@ -18,7 +18,7 @@ export function render() {
   ${props.length ? `<div class="section-title">Offene Zeit-Vorschläge (${props.length})</div>
   <div class="card flat">${props.map((x) => {
     const e = S.data.events.find((y) => y.id === x.event);
-    return `<div class="list-row"><span class="grow"><b>${esc(S.data.players.find((p) => p.id === x.player)?.name || '?')}</b>: ${KIND[e.kind]} ${new Date(e.starts_at).toLocaleDateString('de-AT', { weekday: 'short', day: 'numeric', month: 'numeric' })}
+    return `<div class="list-row"><span class="grow"><b>${esc(S.data.players.find((p) => p.id === x.player)?.name || '?')}</b>: ${KIND[e.kind]} ${new Date(e.starts_at).toLocaleDateString('de-AT', { timeZone: 'Europe/Vienna', weekday: 'short', day: 'numeric', month: 'numeric' })}
       ${hm(new Date(e.starts_at))} → <b>${hm(new Date(x.new_start))}</b>${x.note ? `<br><span class="small dim">${esc(x.note)}</span>` : ''}
       <br><span class="small dim">${(() => { const need = proposalVoters(x); const ok = (S.data.proposalVotes || []).filter((v) => v.proposal === x.id && v.ok && need.some((p) => p.id === v.player)).length; return `${ok} von ${need.length} einverstanden`; })()}</span></span>
       <button class="btn sm primary" data-act="decideProposal" data-id="${x.id}" data-ok="1">Für alle annehmen</button>
@@ -59,10 +59,11 @@ export function render() {
   <form class="card" data-submit="saveSettings">
     <label class="field"><span>Teamname</span><input name="name" maxlength="60" value="${esc(S.data.team.name)}"></label>
     <div class="small dim" style="margin:0 2px 6px">Zu-/Absagen bis … Stunden vor Beginn</div>
-    <div class="grid3">
+    <div class="grid2">
       <label class="field"><span>Training</span><input name="d_training" type="number" min="0" max="336" step="0.5" value="${st.deadlines.training ?? 0}"></label>
       <label class="field"><span>Spiel</span><input name="d_spiel" type="number" min="0" max="336" step="0.5" value="${st.deadlines.spiel ?? 0}"></label>
       <label class="field"><span>Turnier</span><input name="d_turnier" type="number" min="0" max="336" step="0.5" value="${st.deadlines.turnier ?? 0}"></label>
+      <label class="field"><span>Event</span><input name="d_event" type="number" min="0" max="336" step="0.5" value="${st.deadlines.event ?? 0}"></label>
     </div>
     <div class="grid2">
       <label class="field"><span>Saisonstart</span><input name="seasonStart" type="date" value="${esc(st.seasonStart || '')}"></label>
@@ -93,11 +94,11 @@ export function openEventForm(e, series = false) {
   const d = e ? new Date(e.starts_at) : null;
   const end = e?.ends_at ? new Date(e.ends_at) : null;
   const kind = e?.kind || 'training';
-  const def = { training: ['18:30', '20:00'], spiel: ['14:00', '18:00'], turnier: ['09:00', '17:00'] };
-  const kindSeg = ['training', 'spiel', 'turnier'].map((k) => `<label style="flex:1"><input type="radio" name="kind" value="${k}" ${k === kind ? 'checked' : ''} style="display:none"><span class="segl">${KIND[k]}</span></label>`).join('');
+  const def = { training: ['18:30', '20:00'], spiel: ['14:00', '18:00'], turnier: ['09:00', '17:00'], event: ['19:00', '23:00'] };
+  const kindSeg = ['training', 'spiel', 'turnier', 'event'].map((k) => `<label style="flex:1"><input type="radio" name="kind" value="${k}" ${k === kind ? 'checked' : ''} style="display:none"><span class="segl">${KIND[k]}</span></label>`).join('');
   const form = sheet(e ? 'Termin bearbeiten' : series ? 'Trainings-Serie' : 'Neuer Termin', `
     ${series ? '<input type="hidden" name="kind" value="training">' : `<div class="seg" style="margin-bottom:14px">${kindSeg}</div>`}
-    <label class="field"><span>Titel ${series ? '(optional)' : '(z. B. Gegner, Turniername)'}</span><input name="title" maxlength="80" value="${esc(e?.title || '')}"></label>
+    <label class="field"><span data-title-label>${series ? 'Titel (optional)' : kind === 'event' ? 'Was? (z. B. Public Viewing, Juxturnier, Weihnachtsfeier)' : 'Titel (z. B. Gegner, Turniername)'}</span><input name="title" maxlength="80" value="${esc(e?.title || '')}"></label>
     ${series ? `
       <div class="field"><span>Wochentage</span><div class="days">${[1, 2, 3, 4, 5, 6, 0].map((i) => `<label><input type="checkbox" name="wd" value="${i}" ${i === 2 || i === 4 ? 'checked' : ''}><span>${DAYS[i]}</span></label>`).join('')}</div></div>
       <div class="grid2"><label class="field"><span>Ab</span><input name="date" type="date" required value="${ymd(new Date())}"></label>
@@ -110,7 +111,7 @@ export function openEventForm(e, series = false) {
     <label class="field"><span>Ort</span><input name="location" maxlength="120" value="${esc(e?.location ?? (kind === 'training' ? st.lastLocation || '' : ''))}"></label>
     <label class="field"><span>Treffpunkt / Abfahrt</span><input name="meet" maxlength="120" value="${esc(e?.meet || '')}"></label>
     <label class="field"><span>Notiz</span><input name="note" maxlength="300" value="${esc(e?.note || '')}"></label>
-    ${series ? '' : `<label class="list-row card" data-home style="padding:12px 14px;margin-bottom:12px${kind === 'training' ? ';display:none' : ''}"><span class="grow">Heimspiel<br><span class="small dim">bei uns, z. B. mit Kantine</span></span>
+    ${series ? '' : `<label class="list-row card" data-home style="padding:12px 14px;margin-bottom:12px${kind === 'spiel' || kind === 'turnier' ? '' : ';display:none'}"><span class="grow">Heimspiel<br><span class="small dim">bei uns, z. B. mit Kantine</span></span>
       <span class="switch"><input type="checkbox" name="home" ${e?.home ? 'checked' : ''}><span></span></span></label>`}
     <label class="field"><span>Eigene Frist in Stunden (leer = Standard)</span><input name="deadline" type="number" min="0" max="336" step="0.5" value="${e?.deadline_hours ?? ''}" placeholder="Standard"></label>
     ${e ? `<button type="button" class="link red" data-act="deleteEvent" data-ev="${e.id}">Termin endgültig löschen</button>` : ''}`,
@@ -121,11 +122,11 @@ export function openEventForm(e, series = false) {
     onSubmit: (f) => {
       const v = Object.fromEntries(new FormData(f));
       const mk = (day) => {
-        const s = new Date(`${day}T${v.start}`);
-        let en = v.end ? new Date(`${day}T${v.end}`) : null;
-        if (en && en <= s) en = new Date(en.getTime() + 864e5);
+        const s = viennaDate(day, v.start);
+        let en = v.end ? viennaDate(day, v.end) : null;
+        if (en && en <= s) en = viennaDate(addDays(day, 1), v.end);
         return { kind: v.kind, title: v.title, starts_at: s.toISOString(), ends_at: en ? en.toISOString() : null,
-          location: v.location, meet: v.meet, note: v.note, home: v.kind !== 'training' && v.home === 'on', deadline_hours: v.deadline === '' ? null : Number(v.deadline) };
+          location: v.location, meet: v.meet, note: v.note, home: (v.kind === 'spiel' || v.kind === 'turnier') && v.home === 'on', deadline_hours: v.deadline === '' ? null : Number(v.deadline) };
       };
       if (series) {
         const wds = new FormData(f).getAll('wd').map(Number);
@@ -149,7 +150,8 @@ export function openEventForm(e, series = false) {
   });
   form.querySelectorAll('input[name=kind]').forEach((r) => r.addEventListener('change', () => {
     syncSeg();
-    const hr = form.querySelector('[data-home]'); if (hr) hr.style.display = r.value === 'training' ? 'none' : '';
+    const hr = form.querySelector('[data-home]'); if (hr) hr.style.display = r.value === 'spiel' || r.value === 'turnier' ? '' : 'none';
+    const tl = form.querySelector('[data-title-label]'); if (tl) tl.textContent = r.value === 'event' ? 'Was? (z. B. Public Viewing, Juxturnier, Weihnachtsfeier)' : 'Titel (z. B. Gegner, Turniername)';
     if (!e) { form.start.value = def[r.value][0]; form.end.value = def[r.value][1]; }
   }));
   syncSeg();
@@ -158,7 +160,7 @@ export function openEventForm(e, series = false) {
 export function openAttendance(e) {
   const rs = S.data.rsvps.filter((r) => r.event === e.id);
   const ps = S.data.players.filter((p) => p.role !== 'trainer' && (p.active || rs.some((r) => r.player === p.id)));
-  sheet('Wer war da?', `<p class="small dim" style="margin-top:-6px">${KIND[e.kind]} am ${new Date(e.starts_at).toLocaleDateString('de-AT')}. Vorausgefüllt mit den Zusagen.</p>
+  sheet('Wer war da?', `<p class="small dim" style="margin-top:-6px">${KIND[e.kind]} am ${new Date(e.starts_at).toLocaleDateString('de-AT', { timeZone: 'Europe/Vienna' })}. Vorausgefüllt mit den Zusagen.</p>
     <div class="card flat">${ps.map((p) => {
       const r = rs.find((x) => x.player === p.id);
       const z = r?.status === 'yes' ? 'zugesagt' : r?.status === 'no' ? 'abgesagt' : r?.status === 'maybe' ? 'vielleicht' : 'keine Antwort';
@@ -190,6 +192,15 @@ export async function autoRotate() {
   } catch { return false; } finally { rotating = false; }
 }
 
+/** Nach Kader-Änderung: Rotation ab nächster Woche neu reihum verteilen (diese Woche bleibt). */
+async function replanRotation() {
+  const ts = templates().filter((t) => t.scope === 'week' && t.rotation);
+  const from = addDays(weekStart(), 7);
+  for (const t of ts) await api.admin(S.auth, 'rotate', { template: t.id, from, weeks: 7, replan: true }).catch(() => {});
+  return ts.length > 0;
+}
+const withReplan = (promise) => promise.then(async (r) => { await replanRotation(); return r; });
+
 export const actions = {
   newSeries() { openEventForm(null, true); },
   async deleteEvent(el) {
@@ -202,7 +213,7 @@ export const actions = {
     const name = String(fd.get('name') || '').trim();
     if (!name) return;
     const role = fd.get('role') === 'trainer' ? 'trainer' : 'player';
-    act(api.admin(S.auth, 'player_save', { name, role }), `${name} als ${role === 'trainer' ? 'Trainer' : 'Spieler'} hinzugefügt`);
+    act(withReplan(api.admin(S.auth, 'player_save', { name, role })), `${name} als ${role === 'trainer' ? 'Trainer' : 'Spieler'} hinzugefügt`);
   },
   editPlayer(el) {
     const p = S.data.players.find((x) => x.id === el.dataset.id);
@@ -216,8 +227,13 @@ export const actions = {
         <span class="switch"><input type="checkbox" name="active" ${p.active ? 'checked' : ''}><span></span></span></label>`, {
       danger: 'Spieler löschen',
       onDanger: () => confirm(`${p.name} samt allen Zusagen löschen? Für Pausen lieber „inaktiv“ nehmen.`)
-        ? act(api.admin(S.auth, 'player_delete', { id: p.id }), 'Gelöscht') : false,
-      onSubmit: (f) => act(api.admin(S.auth, 'player_save', { id: p.id, name: f.name.value, active: f.active.checked, role: new FormData(f).get('role') }), 'Gespeichert'),
+        ? act(withReplan(api.admin(S.auth, 'player_delete', { id: p.id })), 'Gelöscht') : false,
+      onSubmit: (f) => {
+        const role = new FormData(f).get('role');
+        const changed = f.active.checked !== p.active || role !== (p.role || 'player');
+        const req = api.admin(S.auth, 'player_save', { id: p.id, name: f.name.value, active: f.active.checked, role });
+        return act(changed ? withReplan(req) : req, changed ? 'Gespeichert, Wochen-Aufgaben neu verteilt' : 'Gespeichert');
+      },
     });
   },
   editTemplate(el) {
@@ -230,7 +246,7 @@ export const actions = {
         <label class="list-row"><span class="grow">Pro Woche<br><span class="small dim">eine Person für die ganze Woche (Mo–So)</span></span><input type="radio" name="scope" value="week" ${t?.scope === 'week' ? 'checked' : ''}></label>
       </div>
       <label class="field mt"><span>Bei welchen Terminen (nur „pro Termin“)</span><select name="when">
-        ${Object.entries({ all: 'Alle Termine', training: 'Nur Trainings', games: 'Nur Spiele & Turniere', home: 'Nur Heimspiele' }).map(([k, l]) => `<option value="${k}" ${(t?.when || 'all') === k ? 'selected' : ''}>${l}</option>`).join('')}
+        ${Object.entries({ all: 'Alle Termine', training: 'Nur Trainings', games: 'Nur Spiele & Turniere', home: 'Nur Heimspiele', events: 'Nur Events' }).map(([k, l]) => `<option value="${k}" ${(t?.when || 'all') === k ? 'selected' : ''}>${l}</option>`).join('')}
       </select></label>
       <label class="list-row card mt" style="padding:12px 14px"><span class="grow">Automatische Rotation<br><span class="small dim">Nur bei „pro Woche“: reihum durch den Kader, 8 Wochen im Voraus</span></span>
         <span class="switch"><input type="checkbox" name="rotation" ${t?.rotation ? 'checked' : ''}><span></span></span></label>`, {
@@ -265,7 +281,7 @@ export const actions = {
     const v = Object.fromEntries(new FormData(form));
     const st = settings();
     const num = (x, d) => (x === '' || isNaN(Number(x)) ? d : Number(x));
-    const next = { ...st, deadlines: { training: num(v.d_training, 0), spiel: num(v.d_spiel, 0), turnier: num(v.d_turnier, 0) },
+    const next = { ...st, deadlines: { training: num(v.d_training, 0), spiel: num(v.d_spiel, 0), turnier: num(v.d_turnier, 0), event: num(v.d_event, 0) },
       seasonStart: v.seasonStart || null, minPlayers: num(v.minPlayers, 5), contact: v.contact.trim(),
       remindVoteHours: Math.round(num(v.remindVoteHours, 12)), remindStartHours: num(v.remindStartHours, 3) };
     act(api.admin(S.auth, 'settings_save', { name: v.name, settings: next }), 'Gespeichert');

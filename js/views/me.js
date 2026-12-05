@@ -3,7 +3,7 @@ import { S, isAdmin, settings, playerName, templates, setMe, setAuth, load, logo
 import { DEMO } from '../api.js';
 import * as push from '../push.js';
 import { esc, sheet, toast } from '../ui.js';
-import { weekStart, weekLabel, dayDate, hm, KIND } from '../dates.js';
+import { weekStart, weekLabel, dayDate, hm, ymd, KIND } from '../dates.js';
 
 export function render() {
   const now = new Date();
@@ -13,7 +13,7 @@ export function render() {
   const myTasks = S.data.tasks.filter((k) => k.player === S.me && tpl.has(k.template))
     .map((k) => {
       const e = k.event ? evById.get(k.event) : null;
-      return { k, when: e ? e.starts_at.slice(0, 10) : k.week_start, label: e ? `${dayDate(new Date(e.starts_at))} · ${e.title || KIND[e.kind]}` : 'Woche ' + weekLabel(k.week_start) };
+      return { k, when: e ? ymd(new Date(e.starts_at)) : k.week_start, label: e ? `${dayDate(new Date(e.starts_at))} · ${e.title || KIND[e.kind]}` : 'Woche ' + weekLabel(k.week_start) };
     })
     .filter((x) => x.when >= ws && (!x.k.event || new Date(evById.get(x.k.event).starts_at) > now))
     .sort((a, b) => a.when.localeCompare(b.when));

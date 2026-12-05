@@ -2,7 +2,7 @@
 import { S, render as rerender, settings, isAdmin, setTab } from '../app.js';
 import { esc } from '../ui.js';
 import { computeStats, taskCounts } from '../stats.js';
-import { parseYmd, shortDate } from '../dates.js';
+import { parseYmd, shortYmd } from '../dates.js';
 
 export function render() {
   const st = settings();
@@ -12,7 +12,7 @@ export function render() {
   const seg = (v, l) => `<button type="button" class="${range === v ? 'on' : ''}" data-act="range" data-v="${v}">${l}</button>`;
 
   return `<div class="seg" style="margin:8px 0 14px">${seg('4w', '4 Wochen')}${st.seasonStart ? seg('season', 'Saison') : ''}${seg('all', 'Gesamt')}</div>
-  ${x.from ? `<div class="small dim" style="margin:-6px 4px 10px">seit ${shortDate(parseYmd(x.from))}${parseYmd(x.from).getFullYear()}</div>` : ''}
+  ${x.from ? `<div class="small dim" style="margin:-6px 4px 10px">seit ${shortYmd(x.from)}${parseYmd(x.from).getFullYear()}</div>` : ''}
   <div class="kpis">
     <div class="kpi"><div class="v">${x.trainings}</div><div class="l">Trainings</div></div>
     <div class="kpi"><div class="v">${x.avg.toFixed(1).replace('.', ',')}</div><div class="l">Ø pro Training</div></div>
@@ -34,8 +34,9 @@ export function render() {
     <div class="card"><div class="reasons">${Object.entries(x.reasons).sort((a, b) => b[1] - a[1]).map(([k, v]) => `<span class="chip">${esc(k)} <b>${v}</b></span>`).join('')}</div></div>` : ''}
   <div class="section-title">Aufgaben-Verteilung</div>
   <div class="card flat">${[...counts.entries()].map(([pid, n]) => ({ p: S.data.players.find((p) => p.id === pid), n }))
-    .filter((r) => r.p?.active).sort((a, b) => a.n - b.n || a.p.name.localeCompare(b.p.name))
-    .map((r) => `<div class="list-row"><span class="grow">${esc(r.p.name)}</span><span class="strong">${r.n}×</span></div>`).join('') || '<div class="empty">Noch keine Aufgaben.</div>'}</div>
+    .filter((r) => r.p?.active).sort((a, b) => a.n.done - b.n.done || a.n.planned - b.n.planned || a.p.name.localeCompare(b.p.name))
+    .map((r) => `<div class="list-row"><span class="grow">${esc(r.p.name)}</span>${r.n.planned ? `<span class="small dim">+${r.n.planned} geplant</span>` : ''}<span class="strong" style="min-width:34px;text-align:right">${r.n.done}×</span></div>`).join('') || '<div class="empty">Noch keine Aufgaben.</div>'}</div>
+  <p class="small dimmer center" style="margin-top:-4px">Gezählt wird bis inkl. dieser Woche. Später eingeteilte Wochen stehen als „geplant“ daneben.</p>
   <p class="small dimmer center">Zählt Zusagen. Wenn der Admin die Anwesenheit korrigiert, gilt die Korrektur.</p>`;
 }
 
@@ -50,7 +51,7 @@ function chart(weekly) {
         const x = pad + i * bw + bw * 0.18;
         return `<rect class="b" x="${x.toFixed(1)}" y="${(H - 16 - h).toFixed(1)}" width="${(bw * 0.64).toFixed(1)}" height="${h.toFixed(1)}" rx="3"><title>${w.avg.toFixed(1)}</title></rect>
           <text class="ax" x="${(x + bw * 0.32).toFixed(1)}" y="${(H - 19 - h).toFixed(1)}" text-anchor="middle">${Math.round(w.avg)}</text>
-          ${i % Math.ceil(weekly.length / 6) === 0 ? `<text class="ax" x="${(x + bw * 0.32).toFixed(1)}" y="${H - 3}" text-anchor="middle">${shortDate(parseYmd(w.week))}</text>` : ''}`;
+          ${i % Math.ceil(weekly.length / 6) === 0 ? `<text class="ax" x="${(x + bw * 0.32).toFixed(1)}" y="${H - 3}" text-anchor="middle">${shortYmd(w.week)}</text>` : ''}`;
       }).join('')}
     </svg></div>`;
 }

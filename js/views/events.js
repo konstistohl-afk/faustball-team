@@ -1,8 +1,8 @@
 // Termine: Zu-/Absagen mit Frist, Fahrgemeinschaften (Spiel/Turnier), Aufgaben pro Termin.
-import { S, act, isAdmin, settings, playerName, activePlayers, activeTrainers, isTrainer, templates } from '../app.js';
+import { S, act, render as rerender, isAdmin, settings, playerName, activePlayers, activeTrainers, isTrainer, templates } from '../app.js';
 import { api } from '../api.js';
 import { esc, sheet, clock, lock, toast } from '../ui.js';
-import { dayDate, hm, MONTHS, KIND, deadlineOf, fmtLeft, fmtWhen } from '../dates.js';
+import { isGame, dayDate, hm, ymd, addDays, vparts, weekStart, isoWeek, parseYmd, weekLabel, DAYS, viennaDate, tzDiffHours, MONTHS, KIND, deadlineOf, fmtLeft, fmtWhen } from '../dates.js';
 import { renderWeek } from './week.js';
 import { openEventForm, openAttendance } from './team.js';
 
@@ -12,27 +12,97 @@ const REASONS = ['Arbeit', 'krank', 'verletzt', 'Uni/Schule', 'Urlaub', 'privat'
 export const taskFits = (t, e) => {
   const w = t.when || 'all';
   if (w === 'training') return e.kind === 'training';
-  if (w === 'games') return e.kind !== 'training';
-  if (w === 'home') return e.kind !== 'training' && !!e.home;
+  if (w === 'games') return isGame(e);
+  if (w === 'home') return isGame(e) && !!e.home;
+  if (w === 'events') return e.kind === 'event';
   return true;
 };
 
 const endOf = (e) => (e.ends_at ? new Date(e.ends_at) : new Date(new Date(e.starts_at).getTime() + 2 * 3600e3));
 
+const VIEW_KEY = 'fbteam.view';
+const dayOf = (e) => ymd(new Date(e.starts_at));
+const MONTH_NAMES = ['Jänner', 'Februar', 'März', 'April', 'Mai', 'Juni', 'Juli', 'August', 'September', 'Oktober', 'November', 'Dezember'];
+
 export function render() {
+  S.ui.view ||= localStorage.getItem(VIEW_KEY) || 'list';
+  S.ui.calOff ||= 0;
   const now = new Date();
+  const adm = isAdmin();
+  const diff = tzDiffHours(now);
+  const tzNote = diff ? `<div class="tz-note">Alle Uhrzeiten in österreichischer Zeit. Dein Handy geht gerade ${Math.abs(diff)} h ${diff > 0 ? 'vor' : 'nach'}.</div>` : '';
+  const seg = `<div class="viewseg" role="tablist">${[['list', 'Liste'], ['week', 'Woche'], ['month', 'Monat']].map(([k, l]) =>
+    `<button role="tab" aria-selected="${S.ui.view === k}" class="${S.ui.view === k ? 'on' : ''}" data-act="setView" data-v="${k}">${l}</button>`).join('')}</div>`;
+  const add = adm ? '<button class="link" data-act="newEvent">+ Termin</button>' : '';
+  const body = S.ui.view === 'week' ? weekView(now, add) : S.ui.view === 'month' ? monthView(now, add) : listView(now, add);
+  return `${tzNote}${S.ui.view === 'list' ? renderWeek() : ''}${seg}${body}`;
+}
+
+function listView(now, add) {
   const evs = S.data.events;
   const upcoming = evs.filter((e) => endOf(e) > now);
   const past = evs.filter((e) => endOf(e) <= now && now - new Date(e.starts_at) < 21 * 864e5).reverse();
-  const adm = isAdmin();
-  const needConfirm = adm ? past.filter((e) => e.kind === 'training' && !e.cancelled && !e.attendance_confirmed).length : 0;
-
-  return `${renderWeek()}
-    <div class="section-title"><span class="grow">Kommende Termine</span>${adm ? '<button class="link" data-act="newEvent">+ Termin</button>' : ''}</div>
+  const needConfirm = isAdmin() ? past.filter((e) => e.kind === 'training' && !e.cancelled && !e.attendance_confirmed).length : 0;
+  return `<div class="section-title"><span class="grow">Kommende Termine</span>${add}</div>
     ${upcoming.length ? upcoming.map((e) => card(e, now)).join('') : '<div class="card empty">Noch keine Termine eingetragen.</div>'}
     ${past.length ? `<div class="section-title"><button class="link" data-act="toggle" data-key="past">${S.ui.open.has('past') ? 'Vergangene ausblenden' : 'Letzte 3 Wochen anzeigen'}</button>
       ${needConfirm ? `<span class="badge cancel" style="margin-left:auto">${needConfirm} × Anwesenheit offen</span>` : ''}</div>
       ${S.ui.open.has('past') ? past.map((e) => card(e, now, true)).join('') : ''}` : ''}`;
+}
+
+const nav = (label, sub) => `<div class="calnav">
+  <button class="icon-btn" data-act="calNav" data-d="-1" aria-label="zurück">‹</button>
+  <button class="grow calnav-t" data-act="calNav" data-d="0"><div>${label}</div>${sub ? `<div class="small dim">${sub}</div>` : ''}</button>
+  <button class="icon-btn" data-act="calNav" data-d="1" aria-label="weiter">›</button></div>`;
+
+function dayCards(day, now) {
+  const list = S.data.events.filter((e) => dayOf(e) === day);
+  return list.map((e) => card(e, now, endOf(e) <= now)).join('');
+}
+
+function weekView(now, add) {
+  const ws = addDays(weekStart(now), 7 * S.ui.calOff);
+  const today = ymd(now);
+  const label = S.ui.calOff === 0 ? 'Diese Woche' : S.ui.calOff === 1 ? 'Nächste Woche' : S.ui.calOff === -1 ? 'Letzte Woche' : 'KW ' + isoWeek(parseYmd(ws));
+  let html = '';
+  for (let i = 0; i < 7; i++) {
+    const day = addDays(ws, i);
+    const p = parseYmd(day);
+    const cards = dayCards(day, now);
+    html += `<div class="calday${day === today ? ' today' : ''}"><div class="calday-t">${DAYS[p.getDay()]} ${p.getDate()}. ${MONTHS[p.getMonth()]}${day === today ? ' · heute' : ''}</div>
+      ${cards || '<div class="calday-empty">frei</div>'}</div>`;
+  }
+  return `<div class="section-title"><span class="grow">Woche</span>${add}</div>${nav(label, `KW ${isoWeek(parseYmd(ws))} · ${weekLabel(ws)}`)}${html}`;
+}
+
+function monthView(now, add) {
+  const p = vparts(now);
+  const idx = p.y * 12 + (p.mo - 1) + S.ui.calOff;
+  const y = Math.floor(idx / 12); const m = idx % 12;
+  const first = `${y}-${String(m + 1).padStart(2, '0')}-01`;
+  const start = addDays(first, -((parseYmd(first).getDay() + 6) % 7));
+  const today = ymd(now);
+  const byDay = new Map();
+  for (const e of S.data.events) { const d = dayOf(e); if (!byDay.has(d)) byDay.set(d, []); byDay.get(d).push(e); }
+  if (!S.ui.day || S.ui.day.slice(0, 7) !== first.slice(0, 7)) S.ui.day = today.slice(0, 7) === first.slice(0, 7) ? today : first;
+  let cells = '';
+  for (let i = 0; i < 42; i++) {
+    const day = addDays(start, i);
+    if (i >= 35 && day.slice(0, 7) !== first.slice(0, 7)) break;
+    const evs = byDay.get(day) || [];
+    const other = day.slice(0, 7) !== first.slice(0, 7);
+    cells += `<button class="mcell${other ? ' other' : ''}${day === today ? ' today' : ''}${day === S.ui.day ? ' sel' : ''}" data-act="pickDay" data-day="${day}" aria-label="${day}${evs.length ? ', ' + evs.length + ' Termine' : ''}">
+      <span class="n">${parseYmd(day).getDate()}</span>
+      <span class="dots">${evs.slice(0, 3).map((e) => `<i class="k-${e.cancelled ? 'cancel' : e.kind}"></i>`).join('')}</span></button>`;
+  }
+  const sel = parseYmd(S.ui.day);
+  const cards = dayCards(S.ui.day, now);
+  return `<div class="section-title"><span class="grow">Monat</span>${add}</div>
+    ${nav(`${MONTH_NAMES[m]} ${y}`, '')}
+    <div class="card mgrid">${['Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa', 'So'].map((d) => `<div class="mh">${d}</div>`).join('')}${cells}</div>
+    <div class="legend small dim">${['training', 'spiel', 'turnier', 'event'].map((k) => `<span><i class="k-${k}"></i>${KIND[k]}</span>`).join('')}</div>
+    <div class="section-title">${DAYS[sel.getDay()]}, ${sel.getDate()}. ${MONTHS[sel.getMonth()]}</div>
+    ${cards || '<div class="card empty">An dem Tag ist nichts.</div>'}`;
 }
 
 function card(e, now, isPast = false) {
@@ -70,9 +140,9 @@ function card(e, now, isPast = false) {
   const isAttendance = isPast && e.kind === 'training' && !e.cancelled;
   return `<article class="card${e.cancelled ? ' muted' : ''}">
     <div class="ev-head">
-      <div class="ev-date"><div class="m">${MONTHS[d.getMonth()]}</div><div class="d">${d.getDate()}</div></div>
+      <div class="ev-date"><div class="m">${MONTHS[vparts(d).mo - 1]}</div><div class="d">${vparts(d).d}</div></div>
       <div class="grow">
-        <div class="ev-title"><span class="badge ${e.kind}">${KIND[e.kind]}</span>${e.home && e.kind !== 'training' ? '<span class="badge gray">Heim</span>' : ''}${e.cancelled ? '<span class="badge cancel">Abgesagt</span>' : ''}${e.kind === 'training' && !e.title ? '' : esc(title)}</div>
+        <div class="ev-title"><span class="badge ${e.kind}">${KIND[e.kind]}</span>${e.home && isGame(e) ? '<span class="badge gray">Heim</span>' : ''}${e.cancelled ? '<span class="badge cancel">Abgesagt</span>' : ''}${e.kind === 'training' && !e.title ? '' : esc(title)}</div>
         <div class="ev-meta">${meta}</div>
         ${e.meet ? `<div class="ev-meta">Treffpunkt: ${esc(e.meet)}</div>` : ''}
         ${e.note ? `<div class="ev-meta">${esc(e.note)}</div>` : ''}
@@ -83,7 +153,7 @@ function card(e, now, isPast = false) {
     ${mine?.status === 'no' && mine.reason ? `<div class="small dim mt">Dein Grund: ${esc(mine.reason)}</div>` : ''}
     ${deadlineLine}
     ${!e.cancelled && !isPast ? proposals(e, now) : ''}
-    ${!e.cancelled && !isPast && e.kind !== 'training' && yes.length < min ? `<div class="warn">Erst ${yes.length} Zusage${yes.length === 1 ? '' : 'n'}, mindestens ${min} nötig</div>` : ''}
+    ${!e.cancelled && !isPast && isGame(e) && yes.length < min ? `<div class="warn">Erst ${yes.length} Zusage${yes.length === 1 ? '' : 'n'}, mindestens ${min} nötig</div>` : ''}
     ${isAttendance ? attendanceLine(e) : ''}
     <button class="counts${S.ui.open.has(whoKey) ? ' open' : ''}" data-act="toggle" data-key="${whoKey}" aria-expanded="${S.ui.open.has(whoKey)}">
       <span class="c-yes">${yes.length} dabei</span><span class="c-no">${no.length} nicht</span>
@@ -335,10 +405,10 @@ export const actions = {
       submit: 'Vorschlag senden',
       onSubmit: (f) => {
         const fd = new FormData(f);
-        const at = (v) => { const [h, m] = String(v).split(':').map(Number); const d = new Date(st); d.setHours(h, m, 0, 0); return d; };
-        const ns = at(fd.get('start'));
-        const ne = fd.get('end') ? at(fd.get('end')) : null;
-        if (ne && ne <= ns) ne.setDate(ne.getDate() + 1);
+        const day = ymd(st);
+        const ns = viennaDate(day, fd.get('start'));
+        let ne = fd.get('end') ? viennaDate(day, fd.get('end')) : null;
+        if (ne && ne <= ns) ne = viennaDate(addDays(day, 1), fd.get('end'));
         if (ns.getTime() === st.getTime() && !ne) { toast('Das ist dieselbe Uhrzeit'); return false; }
         return act(api.propose(S.auth, e.id, S.me, ns.toISOString(), ne ? ne.toISOString() : null, String(fd.get('note') || '').trim()), 'Vorschlag gesendet');
       },
@@ -362,6 +432,14 @@ export const actions = {
     const x = S.data.proposals.find((y) => y.id === el.dataset.id);
     if (ok && !confirm(`Termin für alle auf ${hm(new Date(x.new_start))} Uhr verschieben, auch wenn noch nicht alle zugestimmt haben? Alle bekommen eine Nachricht.`)) return;
     act(api.admin(S.auth, 'proposal_decide', { id: el.dataset.id, accept: ok }), ok ? 'Uhrzeit geändert' : 'Abgelehnt');
+  },
+  setView(el) { S.ui.view = el.dataset.v; S.ui.calOff = 0; localStorage.setItem(VIEW_KEY, S.ui.view); rerender(); },
+  calNav(el) { const d = Number(el.dataset.d); S.ui.calOff = d === 0 ? 0 : S.ui.calOff + d; if (d === 0) S.ui.day = null; rerender(); },
+  pickDay(el) {
+    const day = el.dataset.day;
+    const p = vparts(new Date()); const [y, m] = day.split('-').map(Number);
+    S.ui.calOff = (y * 12 + m - 1) - (p.y * 12 + p.mo - 1);
+    S.ui.day = day; rerender();
   },
   newEvent() { openEventForm(null); },
   editEvent(el) { openEventForm(ev(el.dataset.ev)); },

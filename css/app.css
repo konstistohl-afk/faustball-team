@@ -296,3 +296,31 @@ textarea { resize: vertical; min-height: 70px; }
 .prop-prog .bar { width: 64px; height: 6px; border-radius: 3px; background: var(--card-2); overflow: hidden; flex: none; }
 .prop-prog .bar i { display: block; height: 100%; background: var(--green); }
 .red { color: var(--red); }
+.tz-note { font-size: 13px; color: var(--text-2); background: var(--card-2); border-radius: 10px; padding: 8px 12px; margin: 0 0 12px; }
+.badge.event { background: rgba(48, 176, 199, .15); color: #0a7d8c; }
+@media (prefers-color-scheme: dark) { .badge.event { background: rgba(64, 200, 224, .18); color: #5ad4ea; } }
+
+/* v1.5: Ansicht Liste / Woche / Monat */
+.viewseg { display: flex; background: var(--card-2); border-radius: 10px; padding: 3px; margin: 4px 0 6px; }
+.viewseg button { flex: 1; border: 0; background: none; padding: 7px 4px; border-radius: 8px; font-size: 14px; font-weight: 500; color: var(--text); }
+.viewseg button.on { background: var(--card); font-weight: 600; box-shadow: 0 1px 3px rgba(0,0,0,.12); }
+.calnav { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+.calnav-t { background: none; border: 0; text-align: center; font-weight: 600; font-size: 16px; color: var(--text); }
+.calday { margin-bottom: 6px; }
+.calday-t { font-size: 13px; font-weight: 600; color: var(--text-2); margin: 12px 4px 6px; text-transform: uppercase; letter-spacing: .03em; }
+.calday.today .calday-t { color: var(--blue); }
+.calday-empty { font-size: 13.5px; color: var(--text-3); padding: 0 4px 4px; }
+.mgrid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 2px; padding: 8px; }
+.mgrid .mh { text-align: center; font-size: 11px; font-weight: 600; color: var(--text-2); padding: 2px 0 6px; }
+.mcell { border: 0; background: none; border-radius: 10px; min-height: 48px; padding: 4px 0; display: flex; flex-direction: column; align-items: center; gap: 4px; color: var(--text); }
+.mcell .n { font-size: 15px; width: 28px; height: 28px; line-height: 28px; border-radius: 50%; }
+.mcell.other { opacity: .35; }
+.mcell.today .n { color: var(--red); font-weight: 700; }
+.mcell.sel .n { background: var(--text); color: var(--card); font-weight: 700; }
+.mcell .dots, .legend { display: flex; gap: 3px; }
+.mcell .dots i, .legend i { width: 6px; height: 6px; border-radius: 50%; display: inline-block; }
+.legend { gap: 14px; justify-content: center; margin: 2px 0 6px; }
+.legend span { display: inline-flex; align-items: center; gap: 5px; }
+i.k-training { background: var(--blue); } i.k-spiel { background: var(--green); } i.k-turnier { background: var(--purple); }
+i.k-event { background: #30b0c7; } i.k-cancel { background: var(--text-3); }
+.mcell .dots i { border-radius: 50%; }

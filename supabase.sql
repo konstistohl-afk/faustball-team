@@ -81,6 +81,10 @@ create unique index if not exists fb_task_week_uq  on fb_task(team, template, we
 
 create table if not exists fb_fail (code text not null, at timestamptz not null default now());
 
+-- v1.5: neue Termin-Art „event“ (Public Viewing, Juxturnier, Weihnachtsfeier …)
+alter table fb_event drop constraint if exists fb_event_kind_check;
+alter table fb_event add constraint fb_event_kind_check check (kind in ('training','spiel','turnier','event'));
+
 -- v1.4: Trainer (sehen und zu-/absagen, zählen aber nicht mit)
 alter table fb_player add column if not exists role text not null default 'player';
 do $$ begin
@@ -180,8 +184,9 @@ create or replace function fb_fmt(ts timestamptz) returns text language sql stab
          || ' ' || to_char(ts at time zone 'Europe/Vienna', 'DD.MM. HH24:MI')
 $$;
 create or replace function fb_label(e fb_event) returns text language sql immutable as $$
-  select case e.kind when 'training' then 'Training' when 'spiel' then 'Spiel' else 'Turnier' end
-         || case when coalesce(e.title,'') <> '' then ' ' || e.title else '' end
+  select case when e.kind = 'event' then coalesce(nullif(e.title,''), 'Event')
+         else case e.kind when 'training' then 'Training' when 'spiel' then 'Spiel' else 'Turnier' end
+              || case when coalesce(e.title,'') <> '' then ' ' || e.title else '' end end
 $$;
 
 create or replace function fb_err(lvl int) returns jsonb language sql immutable as $$
@@ -363,14 +368,14 @@ begin
 
   if p_action = 'event_save' then
     ev := p;
-    if ev->>'kind' not in ('training','spiel','turnier') or ev->>'starts_at' is null then return jsonb_build_object('error','invalid'); end if;
+    if ev->>'kind' not in ('training','spiel','turnier','event') or ev->>'starts_at' is null then return jsonb_build_object('error','invalid'); end if;
     if coalesce(ev->>'id','') <> '' then
       select starts_at into old_start from fb_event where id = (ev->>'id')::uuid and team = p_code;
       update fb_event set kind = ev->>'kind', title = left(coalesce(ev->>'title',''),80),
         starts_at = (ev->>'starts_at')::timestamptz, ends_at = nullif(ev->>'ends_at','')::timestamptz,
         location = left(coalesce(ev->>'location',''),120), meet = left(coalesce(ev->>'meet',''),120),
         note = left(coalesce(ev->>'note',''),300), deadline_hours = nullif(ev->>'deadline_hours','')::numeric,
-        home = ev->>'kind' <> 'training' and coalesce((ev->>'home')::boolean, false), updated_at = now()
+        home = ev->>'kind' in ('spiel','turnier') and coalesce((ev->>'home')::boolean, false), updated_at = now()
       where id = (ev->>'id')::uuid and team = p_code returning id into nid;
       if ev->>'kind' = 'training' then delete from fb_ride where event = nid; end if;
       if nid is not null and old_start is distinct from (ev->>'starts_at')::timestamptz and (ev->>'starts_at')::timestamptz > now() then
@@ -384,7 +389,7 @@ begin
       insert into fb_event(team, kind, title, starts_at, ends_at, location, meet, note, deadline_hours, home)
       values (p_code, ev->>'kind', left(coalesce(ev->>'title',''),80), (ev->>'starts_at')::timestamptz, nullif(ev->>'ends_at','')::timestamptz,
         left(coalesce(ev->>'location',''),120), left(coalesce(ev->>'meet',''),120), left(coalesce(ev->>'note',''),300),
-        nullif(ev->>'deadline_hours','')::numeric, ev->>'kind' <> 'training' and coalesce((ev->>'home')::boolean, false))
+        nullif(ev->>'deadline_hours','')::numeric, ev->>'kind' in ('spiel','turnier') and coalesce((ev->>'home')::boolean, false))
       returning id into nid;
     end if;
     return jsonb_build_object('ok', true, 'id', nid);
@@ -392,11 +397,11 @@ begin
   elsif p_action = 'event_bulk' then
     if jsonb_array_length(p->'events') > 120 then return jsonb_build_object('error','too-many'); end if;
     for ev in select * from jsonb_array_elements(p->'events') loop
-      if ev->>'kind' not in ('training','spiel','turnier') then continue; end if;
+      if ev->>'kind' not in ('training','spiel','turnier','event') then continue; end if;
       insert into fb_event(team, kind, title, starts_at, ends_at, location, meet, note, deadline_hours, home)
       values (p_code, ev->>'kind', left(coalesce(ev->>'title',''),80), (ev->>'starts_at')::timestamptz, nullif(ev->>'ends_at','')::timestamptz,
         left(coalesce(ev->>'location',''),120), left(coalesce(ev->>'meet',''),120), left(coalesce(ev->>'note',''),300),
-        nullif(ev->>'deadline_hours','')::numeric, ev->>'kind' <> 'training' and coalesce((ev->>'home')::boolean, false));
+        nullif(ev->>'deadline_hours','')::numeric, ev->>'kind' in ('spiel','turnier') and coalesce((ev->>'home')::boolean, false));
     end loop;
     return jsonb_build_object('ok', true);
 
@@ -431,6 +436,11 @@ begin
       settings = coalesce(p->'settings', settings),
       task_templates = coalesce(p->'taskTemplates', task_templates)
     where code = p_code;
+    -- Einteilungen gelöschter Aufgaben mit entfernen
+    if p ? 'taskTemplates' then
+      delete from fb_task where team = p_code
+        and template not in (select x->>'id' from jsonb_array_elements(p->'taskTemplates') x);
+    end if;
     return jsonb_build_object('ok', true);
 
   elsif p_action = 'pin_change' then
@@ -454,6 +464,10 @@ begin
     players := array(select id from fb_player where team = p_code and active and role = 'player' order by sort, name);
     n := coalesce(array_length(players, 1), 0);
     if n = 0 then return jsonb_build_object('error','no-players'); end if;
+    -- replan (z. B. nach Kader-Änderung): ab „from“ alles neu verteilen
+    if coalesce((p->>'replan')::boolean, false) then
+      delete from fb_task where team = p_code and template = p->>'template' and week_start >= (p->>'from')::date;
+    end if;
     select player into last from fb_task where team = p_code and template = p->>'template' and week_start is not null
       and player is not null and week_start < (p->>'from')::date order by week_start desc limit 1;
     idx := coalesce(array_position(players, last), 0);
@@ -642,6 +656,8 @@ create or replace function fb_push_due() returns jsonb
 language plpgsql security definer set search_path = public, extensions as $$
 declare res jsonb := '[]'; r record;
 begin
+  -- nur ein Lauf gleichzeitig (Sofort-Versand + 10-Minuten-Lauf), sonst käme eine Nachricht doppelt
+  perform pg_advisory_xact_lock(424242);
   -- 1) Warteschlange (Vorschläge, Zeitänderungen …)
   for r in
     select q.id, q.title, q.body, s.endpoint, s.keys from fb_push_queue q
@@ -734,3 +750,7 @@ update fb_team set task_templates = (
   select jsonb_agg(case when x->>'id' = 'kantine' and not (x ? 'when') then x || '{"when":"home"}' else x end)
   from jsonb_array_elements(task_templates) x)
 where exists (select 1 from jsonb_array_elements(task_templates) x where x->>'id' = 'kantine' and not (x ? 'when'));
+
+-- v1.5: Einteilungen von Aufgaben aufräumen, die es nicht mehr gibt
+delete from fb_task k using fb_team t
+where k.team = t.code and k.template not in (select x->>'id' from jsonb_array_elements(t.task_templates) x);
